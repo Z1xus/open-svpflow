@@ -1897,7 +1897,9 @@ impl Renderer {
                     let wt = pass.y_weights[(pass.step_y - r) as usize];
                     let wb = pass.y_weights[r as usize];
                     let weights = (wt, wb, pass.shift_y.min(15));
-                    if !direct {
+                    if direct {
+                        plan.mix_rows(&channels, (upper, lower), weights);
+                    } else {
                         plan.fill(&channels, lanes, span, (upper, lower), weights);
                     }
                     let base = pel * py * pitch;
@@ -1906,15 +1908,7 @@ impl Renderer {
                         let start = (py - pass.row_base) as usize * dst.pitch;
                         let out = &mut dst.data[start..][..width];
                         if direct {
-                            plan.draw(
-                                out,
-                                p,
-                                base,
-                                &channels,
-                                (upper, lower),
-                                weights,
-                                (self.time, self.time_blend, median),
-                            );
+                            plan.draw::<T, N>(out, p, base, (self.time, self.time_blend, median));
                         } else {
                             let view = std::array::from_fn(|k| &lanes[k * span..(k + 1) * span]);
                             kernel(out, p, base, width, &view);
@@ -2247,6 +2241,7 @@ mod row {
 
         pub(in super::super) struct Interpolation {
             chunks: Vec<Chunk>,
+            mixed: Vec<i16>,
             grid: usize,
             shift: u32,
         }
@@ -2289,6 +2284,7 @@ mod row {
                 }
                 Some(Self {
                     chunks,
+                    mixed: Vec::new(),
                     grid,
                     shift: pass.shift_x,
                 })
@@ -2325,27 +2321,38 @@ mod row {
                 }
             }
 
-            #[allow(clippy::too_many_arguments)]
+            pub(in super::super) fn mix_rows<const N: usize>(
+                &mut self,
+                channels: &[&[i16]; N],
+                (upper, lower): (i32, i32),
+                (wt, wb, shift): (i16, i16, u32),
+            ) {
+                let rows = self.rows(channels, upper, lower);
+                self.mixed.resize(N * self.grid, 0);
+                for ((top, bottom), out) in
+                    rows.into_iter().zip(self.mixed.chunks_exact_mut(self.grid))
+                {
+                    for ((dst, &a), &b) in out.iter_mut().zip(top).zip(bottom) {
+                        *dst = a.wrapping_mul(wt).wrapping_add(b.wrapping_mul(wb)) >> shift;
+                    }
+                }
+            }
+
             pub(in super::super) fn draw<T: Sample, const N: usize>(
                 &self,
                 out: &mut [T],
                 p: &Prepared<'_, T>,
                 base: i32,
-                channels: &[&[i16]; N],
-                rows: (i32, i32),
-                weights: (i16, i16, u32),
                 blend: (i32, i32, bool),
             ) {
+                assert_eq!(self.mixed.len(), N * self.grid);
                 if p.avx512 {
-                    unsafe { self.draw_wide(out, p, base, channels, rows, weights, blend) }
+                    unsafe { self.draw_wide::<T, N>(out, p, base, blend) }
                     return;
                 }
-                let (wt, wb, shift_y) = weights;
                 let (time, tb, median) = blend;
-                let rows = self.rows(channels, rows.0, rows.1);
                 let (t, rt, full) = (splat(time), splat(256 - time), splat(255));
                 unsafe {
-                    let sy = _mm_cvtsi32_si128(shift_y as i32);
                     let sx = _mm_cvtsi32_si128(self.shift as i32);
                     p.run(out, base, out.len(), |c, at, start| {
                         let chunk = &self.chunks[c / 16];
@@ -2359,8 +2366,8 @@ mod row {
                         let indices = _mm256_loadu_si256(chunk.indices.as_ptr().add(4 * i).cast());
                         let weights = _mm256_loadu_si256(chunk.weights.as_ptr().add(i).cast());
                         let lane = |k: usize| {
-                            let (top, bot) = rows[k];
-                            let mix = _mm256_broadcastsi128_si256(chunk.mix(top, bot, wt, wb, sy));
+                            let values = self.mixed.as_ptr().add(k * self.grid + chunk.start);
+                            let mix = _mm256_broadcastsi128_si256(_mm_loadu_si128(values.cast()));
                             let pairs = _mm256_shuffle_epi8(mix, indices);
                             _mm256_sra_epi32(_mm256_madd_epi16(pairs, weights), sx)
                         };
@@ -2395,23 +2402,17 @@ mod row {
                 }
             }
 
-            #[allow(clippy::too_many_arguments)]
             #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
             unsafe fn draw_wide<T: Sample, const N: usize>(
                 &self,
                 out: &mut [T],
                 p: &Prepared<'_, T>,
                 base: i32,
-                channels: &[&[i16]; N],
-                (upper, lower): (i32, i32),
-                (wt, wb, shift_y): (i16, i16, u32),
                 (time, tb, median): (i32, i32, bool),
             ) {
                 use std::arch::x86_64::{
                     _mm512_broadcast_i32x4, _mm512_or_si512, _mm512_shuffle_epi8, _mm512_sra_epi32,
                 };
-                let rows = self.rows(channels, upper, lower);
-                let sy = _mm_cvtsi32_si128(shift_y as i32);
                 let sx = _mm_cvtsi32_si128(self.shift as i32);
                 let offsets = offsets512(p.pel);
                 let pitch = pitch512(p.pitch_i32);
@@ -2440,8 +2441,8 @@ mod row {
                     let indices = _mm512_loadu_si512(chunk.indices.as_ptr().cast());
                     let weights = _mm512_loadu_si512(chunk.weights.as_ptr().cast());
                     let lane = |k: usize| {
-                        let (top, bot) = rows[k];
-                        let mix = _mm512_broadcast_i32x4(chunk.mix(top, bot, wt, wb, sy));
+                        let values = self.mixed.as_ptr().add(k * self.grid + chunk.start);
+                        let mix = _mm512_broadcast_i32x4(_mm_loadu_si128(values.cast()));
                         let pairs = _mm512_shuffle_epi8(mix, indices);
                         _mm512_sra_epi32(_mm512_madd_epi16(pairs, weights), sx)
                     };

@@ -3,6 +3,7 @@
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
     clippy::float_cmp,
+    clippy::inline_always,
     clippy::neg_cmp_op_on_partial_ord,
     clippy::many_single_char_names
 )]
@@ -50,6 +51,7 @@ impl Plane<'_> {
         f32::from(self.data[y * self.pitch + x])
     }
 
+    #[inline(always)]
     fn sample(&self, x: f32, y: f32, (width, height): (usize, usize)) -> f32 {
         let (left, top) = (x as usize, y as usize);
         let (right, below) = ((left + 1).min(width - 1), (top + 1).min(height - 1));
@@ -495,12 +497,6 @@ impl Layer<'_> {
         (self.size.0 / ratio, self.size.1 / ratio)
     }
 
-    fn gap(&self, plane: usize, x: usize, y: usize) -> f32 {
-        let cell = CELL / self.ratio(plane);
-        let at = (self.size.1 / self.ratio + y / cell) * self.pitch.1 + x / cell;
-        f32::from(self.chroma[1][at]) * 8.0 - 8.0
-    }
-
     #[must_use]
     pub fn empty(&self) -> bool {
         let (width, height) = (self.size.0.div_ceil(CELL), self.size.1.div_ceil(CELL));
@@ -509,6 +505,7 @@ impl Layer<'_> {
             .all(|row| row[..width].iter().all(|&distance| distance != 0))
     }
 
+    #[inline(always)]
     fn texel(&self, plane: usize, x: usize, y: usize) -> (f32, f32) {
         let gain = |x: usize, y: usize| f32::from(self.luma[y * self.pitch.0 + x]);
         if plane == 0 {
@@ -516,12 +513,22 @@ impl Layer<'_> {
             return (gain(x, y) / GAIN, f32::from(offset) / OFFSET);
         }
         let ratio = self.ratio;
-        let mut total = 0.0;
-        for dy in 0..ratio {
-            for dx in 0..ratio {
-                total += gain(x * ratio + dx, y * ratio + dy);
+        let total = match ratio {
+            1 => gain(x, y),
+            2 => {
+                let (x, y) = (2 * x, 2 * y);
+                gain(x, y) + gain(x + 1, y) + gain(x, y + 1) + gain(x + 1, y + 1)
             }
-        }
+            _ => {
+                let mut total = 0.0;
+                for dy in 0..ratio {
+                    for dx in 0..ratio {
+                        total += gain(x * ratio + dx, y * ratio + dy);
+                    }
+                }
+                total
+            }
+        };
         let offset = self.chroma[plane - 1][y * self.pitch.1 + x];
         (
             total / ((ratio * ratio) as f32 * GAIN),
@@ -529,6 +536,7 @@ impl Layer<'_> {
         )
     }
 
+    #[inline(always)]
     fn model(&self, plane: usize, x: f32, y: f32) -> (f32, f32) {
         let (width, height) = self.plane(plane);
         let (left, top) = (x as usize, y as usize);
@@ -545,36 +553,27 @@ impl Layer<'_> {
         (mix(upper.0, lower.0, fy), mix(upper.1, lower.1, fy))
     }
 
-    fn scene(&self, plane: usize, raw: Plane, x: f32, y: f32, fill: bool) -> (f32, bool) {
+    fn fill(&self, plane: usize, raw: Plane, x: f32, y: f32) -> Option<f32> {
         let size = self.plane(plane);
-        let under = |x: f32, y: f32| {
-            let (a, b) = self.model(plane, x, y);
-            (a.abs() >= MIN).then(|| ((raw.sample(x, y, size) - b) / a).clamp(0.0, 255.0))
-        };
-        if let Some(scene) = under(x, y) {
-            return (scene, true);
-        }
         let radius = FILL / self.ratio(plane) as f32;
         let top = ((size.0 - 1) as f32, (size.1 - 1) as f32);
         for ring in 1..=3 {
-            if !fill {
-                break;
-            }
             let radius = radius * ring as f32;
             let (mut total, mut count) = (0.0, 0.0);
             for side in (0..9).filter(|&side| side != 4) {
-                let near = (x + (side % 3 - 1) as f32 * radius).clamp(0.0, top.0);
-                let scene = under(near, (y + (side / 3 - 1) as f32 * radius).clamp(0.0, top.1));
-                if let Some(scene) = scene {
-                    total += scene;
+                let u = (x + (side % 3 - 1) as f32 * radius).clamp(0.0, top.0);
+                let v = (y + (side / 3 - 1) as f32 * radius).clamp(0.0, top.1);
+                let (a, b) = self.model(plane, u, v);
+                if a.abs() >= MIN {
+                    total += ((raw.sample(u, v, size) - b) / a).clamp(0.0, 255.0);
                     count += 1.0;
                 }
             }
             if count > 0.0 {
-                return (total / count, true);
+                return Some(total / count);
             }
         }
-        (raw.sample(x, y, size), false)
+        None
     }
 
     fn identity(&self, plane: usize, x: usize, y: usize) -> bool {
@@ -625,7 +624,13 @@ impl Layer<'_> {
 
     pub fn peel(&self, plane: usize, output: &mut [u8], pitch: usize, raw: Plane) {
         self.for_each_active(plane, |x, y| {
-            output[y * pitch + x] = pixel(self.scene(plane, raw, x as f32, y as f32, true).0);
+            let (a, b) = self.texel(plane, x, y);
+            let value = raw.at(x, y);
+            output[y * pitch + x] = pixel(if a.abs() >= MIN {
+                (value - b) / a
+            } else {
+                self.fill(plane, raw, x as f32, y as f32).unwrap_or(value)
+            });
         });
     }
 
@@ -657,58 +662,81 @@ impl Layer<'_> {
         let top = ((width - 1) as f32, (height - 1) as f32);
         let (first, second, time) = (frames.first[plane], frames.second[plane], frames.time);
         let far = (motion.far() + 1.0).max(16.0);
+        let cell = CELL / ratio;
+        let cover = &self.chroma[1][self.size.1 / self.ratio * self.pitch.1..];
         for y in 0..height {
+            let row = &cover[y / cell * self.pitch.1..][..width.div_ceil(cell)];
             let mut steps = None;
-            for x in 0..width {
-                let gap = self.gap(plane, x, y);
+            for (cx, &distance) in row.iter().enumerate() {
+                let gap = f32::from(distance) * 8.0 - 8.0;
                 if gap > far {
                     continue;
                 }
                 let steps = steps.get_or_insert_with(|| motion.steps(y, ratio));
-                let [fx, fy, bx, by] = steps.at(x);
-                let (fx, fy, bx, by) = (fx * time, fy * time, bx * (1.0 - time), by * (1.0 - time));
-                let reach = fx.abs().max(fy.abs()).max(bx.abs()).max(by.abs()) * ratio as f32;
-                if gap > (reach + 1.0).max(16.0) {
-                    continue;
-                }
-                let (ax, ay) = (x as f32, y as f32);
-                let moved = |raw: Plane, dx: f32, dy: f32| {
-                    let (x, y) = ((ax + dx).clamp(0.0, top.0), (ay + dy).clamp(0.0, top.1));
-                    let (a, b) = self.model(plane, x, y);
-                    let on = (a - 1.0).abs() >= 1e-4 || b.abs() >= 1e-2;
-                    let scene = self.scene(plane, raw, x, y, true);
-                    (scene, on, raw.sample(x, y, (width, height)))
-                };
-                let ((mut moved_f, on_f, raw_f), (mut moved_b, on_b, raw_b)) =
-                    (moved(first, fx, fy), moved(second, bx, by));
-                if on_f != on_b && moved_f.1 && moved_b.1 {
-                    let gap = (moved_f.0 - moved_b.0).abs();
-                    if on_f && (raw_f - moved_b.0).abs() < gap {
-                        moved_f.0 = raw_f;
-                    } else if on_b && (raw_b - moved_f.0).abs() < gap {
-                        moved_b.0 = raw_b;
+                for x in cx * cell..((cx + 1) * cell).min(width) {
+                    let [fx, fy, bx, by] = steps.at(x);
+                    let (fx, fy, bx, by) =
+                        (fx * time, fy * time, bx * (1.0 - time), by * (1.0 - time));
+                    if gap > 16.0 {
+                        let reach =
+                            fx.abs().max(fy.abs()).max(bx.abs()).max(by.abs()) * ratio as f32;
+                        if gap > reach + 1.0 {
+                            continue;
+                        }
                     }
+                    let (a, b) = self.texel(plane, x, y);
+                    let own = (first.at(x, y), second.at(x, y));
+                    let layered = gap <= 0.0 && (a, b) != (1.0, 0.0);
+                    let dst = &mut output[y * pitch + x];
+                    if a.abs() < MIN || (layered && (own.0 - own.1).abs() <= SAME) {
+                        *dst = pixel(mix(own.0, own.1, time));
+                        continue;
+                    }
+                    let under = |v: f32| ((v - b) / a).clamp(0.0, 255.0);
+                    let moved = |raw: Plane, value: f32, dx: f32, dy: f32| {
+                        if dx == 0.0 && dy == 0.0 {
+                            return (
+                                Some(under(value)),
+                                (a - 1.0).abs() >= 1e-4 || b.abs() >= 1e-2,
+                                value,
+                            );
+                        }
+                        let x = (x as f32 + dx).clamp(0.0, top.0);
+                        let y = (y as f32 + dy).clamp(0.0, top.1);
+                        let (gain, shift) = self.model(plane, x, y);
+                        let on = (gain - 1.0).abs() >= 1e-4 || shift.abs() >= 1e-2;
+                        let value = raw.sample(x, y, (width, height));
+                        let scene = if gain.abs() >= MIN {
+                            Some(((value - shift) / gain).clamp(0.0, 255.0))
+                        } else {
+                            self.fill(plane, raw, x, y)
+                        };
+                        (scene, on, value)
+                    };
+                    let (f, on_f, raw_f) = moved(first, own.0, fx, fy);
+                    let (r, on_b, raw_b) = moved(second, own.1, bx, by);
+                    let base = || mix(under(own.0), under(own.1), time);
+                    let scene = match (f, r) {
+                        (Some(mut f), Some(mut r)) => {
+                            if on_f != on_b {
+                                let gap = (f - r).abs();
+                                if on_f && (raw_f - r).abs() < gap {
+                                    f = raw_f;
+                                } else if on_b && (raw_b - f).abs() < gap {
+                                    r = raw_b;
+                                }
+                            }
+                            match algo {
+                                1 => r,
+                                2 => f,
+                                _ => median(f, r, base()),
+                            }
+                        }
+                        (Some(v), None) | (None, Some(v)) => v,
+                        (None, None) => base(),
+                    };
+                    *dst = pixel(a * scene + b);
                 }
-                let base = mix(
-                    self.scene(plane, first, ax, ay, false).0,
-                    self.scene(plane, second, ax, ay, false).0,
-                    time,
-                );
-                let scene = match (algo, moved_f.1, moved_b.1) {
-                    (1, _, true) | (_, false, true) => moved_b.0,
-                    (1 | 2, true, _) | (_, true, false) => moved_f.0,
-                    (_, true, true) => median(moved_f.0, moved_b.0, base),
-                    _ => base,
-                };
-                let (a, b) = self.texel(plane, x, y);
-                let own = (first.at(x, y), second.at(x, y));
-                let layered = gap <= 0.0 && (a, b) != (1.0, 0.0);
-                let kept = a.abs() < MIN || (layered && (own.0 - own.1).abs() <= SAME);
-                output[y * pitch + x] = pixel(if kept {
-                    mix(own.0, own.1, time)
-                } else {
-                    a * scene + b
-                });
             }
         }
     }

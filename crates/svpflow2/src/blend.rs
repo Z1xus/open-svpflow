@@ -14,6 +14,7 @@ struct Plan {
     weights: Vec<f32>,
     divisor: f32,
     gamma: f32,
+    linear: Option<Box<[f32; 256]>>,
     info: vs::VideoInfo,
     step: (i64, i64),
     frames: i32,
@@ -135,6 +136,11 @@ unsafe fn plan(
         weights: weights.into_iter().map(|weight| weight as f32).collect(),
         divisor: divisor as f32,
         gamma: gamma as f32,
+        linear: ((gamma as f32).to_bits() != 1.0_f32.to_bits()).then(|| {
+            Box::new(std::array::from_fn(|i| {
+                (f32::from(i as u8) / 255.0).powf(gamma as f32)
+            }))
+        }),
         info,
         step,
         frames,
@@ -254,8 +260,8 @@ impl BlendState {
         let entries = self.window_entries(n);
         if let Some(sources) = unsafe { self.inner.pure_sources(&entries, frame_ctx, vsapi) }
             && let Some(output) = unsafe {
-                self.blend_sources_cpu(
-                    n, &sources, &api, get_frame, free_frame, frame_ctx, core, sizes,
+                self.blend_frames_cpu(
+                    n, &sources, &api, get_frame, free_frame, frame_ctx, core, sizes, None,
                 )
             }
         {
@@ -379,8 +385,6 @@ impl BlendState {
         let free_frame = unsafe { vs::table_fn::<vs::FreeFrame>(vsapi, vs::FREE_FRAME) };
         let sizes = self.sizes()?;
         let Plan { gamma, divisor, .. } = self.plan;
-        let curved = |plane| plane == 0 && gamma.to_bits() != 1.0_f32.to_bits();
-        let mut sums = sizes.map(|(width, height)| vec![0.0f32; width * height]);
         let entries = if self.inner.options.fast_blend() && self.plan.weights.len() > 5 {
             self.window_entries(n)
         } else if self.inner.options.adaptive_blend() && self.plan.weights.len() > 7 {
@@ -398,13 +402,31 @@ impl BlendState {
         };
         if let Some(sources) = unsafe { self.inner.pure_sources(&entries, frame_ctx, vsapi) }
             && let Some(output) = unsafe {
-                self.blend_sources_cpu(
-                    n, &sources, &api, get_frame, free_frame, frame_ctx, core, sizes,
+                self.blend_frames_cpu(
+                    n, &sources, &api, get_frame, free_frame, frame_ctx, core, sizes, None,
                 )
             }
         {
             return Some(output);
         }
+        let bytes: usize = sizes.iter().map(|(width, height)| width * height).sum();
+        let extra = entries.len().saturating_sub(5);
+        if extra <= 4 && bytes.saturating_mul(extra) <= 12 * 1024 * 1024 {
+            return unsafe {
+                self.blend_frames_cpu(
+                    n,
+                    &entries,
+                    &api,
+                    get_frame,
+                    free_frame,
+                    frame_ctx,
+                    core,
+                    sizes,
+                    Some((vsapi, held)),
+                )
+            };
+        }
+        let mut sums = sizes.map(|(width, height)| vec![0.0f32; width * height]);
         for (frame, weight) in entries {
             let rendered = unsafe {
                 self.inner
@@ -422,14 +444,16 @@ impl BlendState {
                         };
                         let data = unsafe { std::slice::from_raw_parts(data, len) };
                         for (row, sum) in data.chunks(stride).zip(sum.chunks_mut(width)) {
-                            for (sum, &value) in sum.iter_mut().zip(row) {
-                                let value = f32::from(value);
-                                let value = if curved(plane) {
-                                    (value / 255.0).powf(gamma)
-                                } else {
-                                    value
-                                };
-                                *sum += weight * value;
+                            if plane == 0
+                                && let Some(lut) = &self.plan.linear
+                            {
+                                for (sum, &value) in sum.iter_mut().zip(row) {
+                                    *sum += weight * lut[usize::from(value)];
+                                }
+                            } else {
+                                for (sum, &value) in sum.iter_mut().zip(row) {
+                                    *sum += weight * f32::from(value);
+                                }
                             }
                         }
                         true
@@ -450,7 +474,7 @@ impl BlendState {
             for (row, sum) in data.chunks_mut(stride).zip(sum.chunks(width)) {
                 for (pixel, &sum) in row.iter_mut().zip(sum) {
                     let value = sum / divisor;
-                    let value = if curved(plane) {
+                    let value = if plane == 0 && self.plan.linear.is_some() {
                         255.0 * value.max(0.0).powf(1.0 / gamma)
                     } else {
                         value
@@ -465,7 +489,7 @@ impl BlendState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn blend_sources_cpu(
+    unsafe fn blend_frames_cpu(
         &self,
         n: i32,
         sources: &[(i32, f32)],
@@ -475,15 +499,16 @@ impl BlendState {
         frame_ctx: vs::Raw,
         core: vs::Raw,
         sizes: [(usize, usize); 3],
+        render: Option<(vs::ConstRaw, &Held)>,
     ) -> Option<vs::ConstRaw> {
         if sources.is_empty() {
             return None;
         }
         let Plan { gamma, divisor, .. } = self.plan;
-        let curved_luma = gamma.to_bits() != 1.0_f32.to_bits();
-        let coalesce = self.inner.options.fast() >= 1 && !curved_luma;
-        let mut combined: Vec<(i32, f32)> = Vec::with_capacity(sources.len());
-        if coalesce {
+        let curved_luma = self.plan.linear.is_some();
+        let coalesce = render.is_none() && self.inner.options.fast() >= 1 && !curved_luma;
+        let mut combined: Vec<(i32, f32)> = Vec::new();
+        let entries = if coalesce {
             for &(idx, weight) in sources {
                 if let Some(slot) = combined.iter_mut().find(|(k, _)| *k == idx) {
                     slot.1 += weight;
@@ -491,13 +516,20 @@ impl BlendState {
                     combined.push((idx, weight));
                 }
             }
+            combined.as_slice()
         } else {
-            combined.extend_from_slice(sources);
-        }
-        let mut frames: Vec<vs::ConstRaw> = Vec::with_capacity(combined.len());
-        let mut weights: Vec<f32> = Vec::with_capacity(combined.len());
-        for &(idx, weight) in &combined {
-            let raw = get_node(get_frame, self.inner.clips.source, idx, frame_ctx);
+            sources
+        };
+        let mut frames: Vec<vs::ConstRaw> = Vec::with_capacity(entries.len());
+        let mut weights: Vec<f32> = Vec::with_capacity(entries.len());
+        for &(idx, weight) in entries {
+            let raw = match render {
+                Some((vsapi, held)) => unsafe {
+                    self.inner
+                        .get_frame(idx, None, frame_ctx, core, vsapi, held)
+                },
+                None => get_node(get_frame, self.inner.clips.source, idx, frame_ctx),
+            };
             if raw.is_null() {
                 for frame in frames {
                     drop_frame(frame, free_frame);
@@ -514,9 +546,6 @@ impl BlendState {
             }
             return None;
         };
-        let to_lin = curved_luma.then(|| {
-            std::array::from_fn::<f32, 256, _>(|i| (f32::from(i as u8) / 255.0).powf(gamma))
-        });
         let inv_gamma = 1.0 / gamma;
         let exact_copy = frames.len() == 1
             && !curved_luma
@@ -552,7 +581,7 @@ impl BlendState {
             }
             let mut rows: Vec<&[u8]> = Vec::with_capacity(src_planes.len());
             if plane == 0
-                && let Some(lut) = &to_lin
+                && let Some(lut) = &self.plan.linear
             {
                 for y in 0..height {
                     rows.clear();
