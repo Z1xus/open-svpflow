@@ -1338,7 +1338,7 @@ impl Renderer {
                             [c0.as_slice(), c1.as_slice()],
                             [None; 2],
                             false,
-                            false,
+                            algo,
                             aux,
                             planes,
                             lanes,
@@ -1374,7 +1374,7 @@ impl Renderer {
                             [c0.as_slice(), c1.as_slice(), c2.as_slice(), c3.as_slice()],
                             [None; 4],
                             false,
-                            false,
+                            algo,
                             aux,
                             planes,
                             lanes,
@@ -1412,7 +1412,7 @@ impl Renderer {
                             [c0.as_slice(), c1.as_slice(), c2.as_slice()],
                             [None, None, Some(v.sad)],
                             true,
-                            false,
+                            algo,
                             aux,
                             planes,
                             lanes,
@@ -1461,7 +1461,7 @@ impl Renderer {
                             ],
                             [None, None, None, None, Some(v.sad)],
                             false,
-                            false,
+                            algo,
                             aux,
                             planes,
                             lanes,
@@ -1524,7 +1524,7 @@ impl Renderer {
                                 Some(v.sad),
                             ],
                             false,
-                            false,
+                            algo,
                             aux,
                             planes,
                             lanes,
@@ -1576,7 +1576,7 @@ impl Renderer {
                             ],
                             [None, None, None, None, Some(v.cover_fwd), Some(v.cover_bwd)],
                             false,
-                            false,
+                            algo,
                             aux,
                             planes,
                             lanes,
@@ -1647,7 +1647,7 @@ impl Renderer {
                                 Some(v.cover_bwd),
                             ],
                             false,
-                            self.fast_occ(),
+                            algo,
                             aux,
                             planes,
                             lanes,
@@ -1724,7 +1724,7 @@ impl Renderer {
                                 Some(v.sad),
                             ],
                             false,
-                            self.fast_occ(),
+                            algo,
                             aux,
                             planes,
                             lanes,
@@ -1822,7 +1822,7 @@ impl Renderer {
         channels: [&[i16]; N],
         samplers: [Option<&[u8]>; N],
         skip_rows: bool,
-        skip_ext: bool,
+        algo: Algo,
         aux: Option<(Plane<'_, T>, Plane<'_, T>)>,
         planes: &mut [(&mut PlaneMut<'_, T>, Plane<'_, T>, Plane<'_, T>)],
         lanes_buf: &mut Vec<i32>,
@@ -1831,6 +1831,7 @@ impl Renderer {
     ) where
         K: Fn(&mut [T], &row::Prepared<'_, T>, i32, usize, &[&[i32]; N]),
     {
+        let skip_ext = self.fast_occ() && matches!(algo, Algo::Extended | Algo::ExtendedSad);
         let grid_w = self.shape.grid_w;
         let grid_h = self.shape.grid_h;
         let pel = self.shape.pel;
@@ -1866,6 +1867,13 @@ impl Renderer {
             lanes_buf.resize(need, 0);
         }
         let lanes = &mut lanes_buf[..need];
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let mut plan = interp
+            .then(|| row::Interpolation::new(pass, grid_w))
+            .flatten();
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let direct = size_of::<T>() == 1
+            && matches!((N, algo), (4, Algo::NoMask { .. }) | (10, Algo::Extended));
         let mut pairs = [0i32; N];
         for by in pass.blocks.start.max(-1)..pass.blocks.end.min(grid_h) {
             let (py0, rows) = pass.block_rows(interp, grid_h, by);
@@ -1878,6 +1886,43 @@ impl Renderer {
             } else {
                 upper + 1
             };
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if let Some(plan) = &mut plan {
+                let median = matches!(algo, Algo::NoMask { median: true });
+                if direct {
+                    plan.classify(&channels, (upper, lower));
+                }
+                for r in 0..rows {
+                    let py = py0 + r;
+                    let wt = pass.y_weights[(pass.step_y - r) as usize];
+                    let wb = pass.y_weights[r as usize];
+                    let weights = (wt, wb, pass.shift_y.min(15));
+                    if !direct {
+                        plan.fill(&channels, lanes, span, (upper, lower), weights);
+                    }
+                    let base = pel * py * pitch;
+                    for ((dst, _, _), prepared) in planes.iter_mut().zip(&prepared) {
+                        let Some(p) = prepared else { continue };
+                        let start = (py - pass.row_base) as usize * dst.pitch;
+                        let out = &mut dst.data[start..][..width];
+                        if direct {
+                            plan.draw(
+                                out,
+                                p,
+                                base,
+                                &channels,
+                                (upper, lower),
+                                weights,
+                                (self.time, self.time_blend, median),
+                            );
+                        } else {
+                            let view = std::array::from_fn(|k| &lanes[k * span..(k + 1) * span]);
+                            kernel(out, p, base, width, &view);
+                        }
+                    }
+                }
+                continue;
+            }
             blocks.clear();
             for bx in -1..grid_w {
                 let px0 = if bx < 0 {
@@ -2192,6 +2237,363 @@ mod row {
 
         use super::super::{Plane, Sample};
         use super::{MAX_STEP, Setup, Weights};
+
+        struct Chunk {
+            start: usize,
+            still: bool,
+            indices: [u8; 64],
+            weights: [[i16; 2]; 16],
+        }
+
+        pub(in super::super) struct Interpolation {
+            chunks: Vec<Chunk>,
+            grid: usize,
+            shift: u32,
+        }
+
+        impl Interpolation {
+            pub(in super::super) fn new(pass: &super::super::Pass<'_>, grid: i32) -> Option<Self> {
+                if grid < 8
+                    || pass.width <= 0
+                    || pass.step_x < 3
+                    || pass.origin_y > pass.step_y
+                    || pass.step_y <= 0
+                    || pass.origin_x > pass.step_x
+                    || pass.origin_x < 0
+                    || pass.width > pass.origin_x + grid * pass.step_x
+                {
+                    return None;
+                }
+                let grid = grid as usize;
+                let origin = pass.origin_x as usize;
+                let step = pass.step_x as usize;
+                let mut chunks = Vec::with_capacity((pass.width as usize).div_ceil(16));
+                for x in (0..pass.width as usize).step_by(16) {
+                    let start = (x.saturating_sub(origin) / step).min(grid - 8);
+                    let mut indices = [0; 64];
+                    let weights = std::array::from_fn(|i| {
+                        let pos = (x + i).saturating_sub(origin);
+                        let left = (pos / step).min(grid - 1);
+                        let right = (left + 1).min(grid - 1);
+                        let a = (2 * (left - start)) as u8;
+                        let b = (2 * (right - start)) as u8;
+                        indices[i * 4..][..4].copy_from_slice(&[a, a + 1, b, b + 1]);
+                        pass.x_weights[pos % step]
+                    });
+                    chunks.push(Chunk {
+                        start,
+                        still: false,
+                        indices,
+                        weights,
+                    });
+                }
+                Some(Self {
+                    chunks,
+                    grid,
+                    shift: pass.shift_x,
+                })
+            }
+
+            fn rows<'a, const N: usize>(
+                &self,
+                channels: &[&'a [i16]; N],
+                upper: i32,
+                lower: i32,
+            ) -> [(&'a [i16], &'a [i16]); N] {
+                channels.map(|ch| {
+                    let row = |y: i32| &ch[y as usize * self.grid..][..self.grid];
+                    (row(upper), row(lower))
+                })
+            }
+
+            pub(in super::super) fn classify<const N: usize>(
+                &mut self,
+                channels: &[&[i16]; N],
+                (upper, lower): (i32, i32),
+            ) {
+                let rows = self.rows(channels, upper, lower);
+                for chunk in &mut self.chunks {
+                    let zero = |k: usize| {
+                        let at = chunk.start..chunk.start + 8;
+                        rows[k].0[at.clone()] == [0; 8] && rows[k].1[at] == [0; 8]
+                    };
+                    chunk.still = zero(0)
+                        && zero(1)
+                        && zero(2)
+                        && zero(3)
+                        && (N != 10 || (zero(8) && zero(9)));
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub(in super::super) fn draw<T: Sample, const N: usize>(
+                &self,
+                out: &mut [T],
+                p: &Prepared<'_, T>,
+                base: i32,
+                channels: &[&[i16]; N],
+                rows: (i32, i32),
+                weights: (i16, i16, u32),
+                blend: (i32, i32, bool),
+            ) {
+                if p.avx512 {
+                    unsafe { self.draw_wide(out, p, base, channels, rows, weights, blend) }
+                    return;
+                }
+                let (wt, wb, shift_y) = weights;
+                let (time, tb, median) = blend;
+                let rows = self.rows(channels, rows.0, rows.1);
+                let (t, rt, full) = (splat(time), splat(256 - time), splat(255));
+                unsafe {
+                    let sy = _mm_cvtsi32_si128(shift_y as i32);
+                    let sx = _mm_cvtsi32_si128(self.shift as i32);
+                    p.run(out, base, out.len(), |c, at, start| {
+                        let chunk = &self.chunks[c / 16];
+                        if chunk.still && (!median || (0..=256).contains(&tb)) {
+                            let b = p.b.still(start, at);
+                            let a = p.a.still(start, at);
+                            let f = if median { tb } else { time };
+                            return blend256_256::<T>(b, a, splat(256 - f), splat(f));
+                        }
+                        let i = c & 8;
+                        let indices = _mm256_loadu_si256(chunk.indices.as_ptr().add(4 * i).cast());
+                        let weights = _mm256_loadu_si256(chunk.weights.as_ptr().add(i).cast());
+                        let lane = |k: usize| {
+                            let (top, bot) = rows[k];
+                            let mix = _mm256_broadcastsi128_si256(chunk.mix(top, bot, wt, wb, sy));
+                            let pairs = _mm256_shuffle_epi8(mix, indices);
+                            _mm256_sra_epi32(_mm256_madd_epi16(pairs, weights), sx)
+                        };
+                        let addr = |k| {
+                            let y = lane(k + 1);
+                            let dy = if (0..=32767).contains(&p.pitch_i32) {
+                                _mm256_madd_epi16(y, p.pitch)
+                            } else {
+                                _mm256_mullo_epi32(y, p.pitch)
+                            };
+                            add(add(at, lane(k)), dy)
+                        };
+                        let (b, a) = (p.b.fetch(addr(0)), p.a.fetch(addr(2)));
+                        if N == 10 {
+                            let (m9, m8) = (lane(8), lane(9));
+                            let masks = _mm256_or_si256(m9, m8);
+                            if _mm256_testz_si256(masks, masks) != 0 {
+                                return blend256_256::<T>(b, a, rt, t);
+                            }
+                            let n1 = (_mm256_testz_si256(m9, m9) == 0).then(|| p.a.fetch(addr(6)));
+                            let c1 = (_mm256_testz_si256(m8, m8) == 0).then(|| p.b.fetch(addr(4)));
+                            blend_ext_256::<T>(b, a, c1, n1, m9, m8, t, full)
+                        } else if median {
+                            let b0 = p.b.still(start, at);
+                            let a0 = p.a.still(start, at);
+                            let mid = shr8(add(mul(splat(256 - tb), b0), mul(splat(tb), a0)));
+                            max(min(mid, max(b, a)), min(b, a))
+                        } else {
+                            blend256_256::<T>(b, a, rt, t)
+                        }
+                    });
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+            unsafe fn draw_wide<T: Sample, const N: usize>(
+                &self,
+                out: &mut [T],
+                p: &Prepared<'_, T>,
+                base: i32,
+                channels: &[&[i16]; N],
+                (upper, lower): (i32, i32),
+                (wt, wb, shift_y): (i16, i16, u32),
+                (time, tb, median): (i32, i32, bool),
+            ) {
+                use std::arch::x86_64::{
+                    _mm512_broadcast_i32x4, _mm512_or_si512, _mm512_shuffle_epi8, _mm512_sra_epi32,
+                };
+                let rows = self.rows(channels, upper, lower);
+                let sy = _mm_cvtsi32_si128(shift_y as i32);
+                let sx = _mm_cvtsi32_si128(self.shift as i32);
+                let offsets = offsets512(p.pel);
+                let pitch = pitch512(p.pitch_i32);
+                let (t, rt, full) = (
+                    _mm512_set1_epi32(time),
+                    _mm512_set1_epi32(256 - time),
+                    _mm512_set1_epi32(255),
+                );
+                for (i, chunk) in self.chunks.iter().enumerate() {
+                    let c = 16 * i;
+                    let start = base + c as i32 * p.pel;
+                    let at = _mm512_add_epi32(_mm512_set1_epi32(start), offsets);
+                    if chunk.still && (!median || (0..=256).contains(&tb)) {
+                        let b = still512(&p.b, start, at, offsets);
+                        let a = still512(&p.a, start, at, offsets);
+                        let f = if median { tb } else { time };
+                        let value = blend256_512::<T>(
+                            b,
+                            a,
+                            _mm512_set1_epi32(256 - f),
+                            _mm512_set1_epi32(f),
+                        );
+                        store512(out, c, out.len(), value);
+                        continue;
+                    }
+                    let indices = _mm512_loadu_si512(chunk.indices.as_ptr().cast());
+                    let weights = _mm512_loadu_si512(chunk.weights.as_ptr().cast());
+                    let lane = |k: usize| {
+                        let (top, bot) = rows[k];
+                        let mix = _mm512_broadcast_i32x4(chunk.mix(top, bot, wt, wb, sy));
+                        let pairs = _mm512_shuffle_epi8(mix, indices);
+                        _mm512_sra_epi32(_mm512_madd_epi16(pairs, weights), sx)
+                    };
+                    let delta = |k| {
+                        let y = lane(k + 1);
+                        let dy = if pitch.short {
+                            _mm512_madd_epi16(y, pitch.vec)
+                        } else {
+                            _mm512_mullo_epi32(y, pitch.vec)
+                        };
+                        _mm512_add_epi32(lane(k), dy)
+                    };
+                    let sample =
+                        |src: &Source<T>, d| fetch512(src, _mm512_add_epi32(at, d), offsets);
+                    let (b, a) = (sample(&p.b, delta(0)), sample(&p.a, delta(2)));
+                    let value = if N == 10 {
+                        let (m9, m8) = (lane(8), lane(9));
+                        let masks = _mm512_or_si512(m9, m8);
+                        if _mm512_test_epi32_mask(masks, masks) == 0 {
+                            blend256_512::<T>(b, a, rt, t)
+                        } else {
+                            let n1 = (_mm512_test_epi32_mask(m9, m9) != 0)
+                                .then(|| sample(&p.a, delta(6)));
+                            let c1 = (_mm512_test_epi32_mask(m8, m8) != 0)
+                                .then(|| sample(&p.b, delta(4)));
+                            blend_ext_512::<T>(b, a, c1, n1, m9, m8, t, full)
+                        }
+                    } else if median {
+                        let (b0, a0) = (
+                            still512(&p.b, start, at, offsets),
+                            still512(&p.a, start, at, offsets),
+                        );
+                        let mid = blend256_512::<T>(
+                            b0,
+                            a0,
+                            _mm512_set1_epi32(256 - tb),
+                            _mm512_set1_epi32(tb),
+                        );
+                        _mm512_max_epi32(
+                            _mm512_min_epi32(mid, _mm512_max_epi32(b, a)),
+                            _mm512_min_epi32(b, a),
+                        )
+                    } else {
+                        blend256_512::<T>(b, a, rt, t)
+                    };
+                    store512(out, c, out.len(), value);
+                }
+            }
+
+            pub(in super::super) fn fill<const N: usize>(
+                &self,
+                channels: &[&[i16]; N],
+                lanes: &mut [i32],
+                span: usize,
+                (upper, lower): (i32, i32),
+                (wt, wb, shift_y): (i16, i16, u32),
+            ) {
+                if has_avx512() {
+                    unsafe {
+                        self.fill_wide(channels, lanes, span, (upper, lower), (wt, wb, shift_y));
+                    }
+                    return;
+                }
+                unsafe {
+                    let sy = _mm_cvtsi32_si128(shift_y as i32);
+                    let sx = _mm_cvtsi32_si128(self.shift as i32);
+                    for ((top, bottom), dst) in self
+                        .rows(channels, upper, lower)
+                        .into_iter()
+                        .zip(lanes.chunks_exact_mut(span))
+                    {
+                        for (chunk, out) in self
+                            .chunks
+                            .iter()
+                            .zip(dst.as_chunks_mut::<16>().0.iter_mut())
+                        {
+                            let mix =
+                                _mm256_broadcastsi128_si256(chunk.mix(top, bottom, wt, wb, sy));
+                            for i in [0, 8] {
+                                let indices =
+                                    _mm256_loadu_si256(chunk.indices.as_ptr().add(4 * i).cast());
+                                let pairs = _mm256_shuffle_epi8(mix, indices);
+                                let weights =
+                                    _mm256_loadu_si256(chunk.weights.as_ptr().add(i).cast());
+                                let values =
+                                    _mm256_sra_epi32(_mm256_madd_epi16(pairs, weights), sx);
+                                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), values);
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[target_feature(enable = "avx512f,avx512bw")]
+            unsafe fn fill_wide<const N: usize>(
+                &self,
+                channels: &[&[i16]; N],
+                lanes: &mut [i32],
+                span: usize,
+                (upper, lower): (i32, i32),
+                (wt, wb, shift_y): (i16, i16, u32),
+            ) {
+                use std::arch::x86_64::{
+                    _mm512_broadcast_i32x4, _mm512_shuffle_epi8, _mm512_sra_epi32,
+                    _mm512_storeu_si512,
+                };
+                let sy = _mm_cvtsi32_si128(shift_y as i32);
+                let sx = _mm_cvtsi32_si128(self.shift as i32);
+                for ((top, bottom), dst) in self
+                    .rows(channels, upper, lower)
+                    .into_iter()
+                    .zip(lanes.chunks_exact_mut(span))
+                {
+                    for (chunk, out) in self
+                        .chunks
+                        .iter()
+                        .zip(dst.as_chunks_mut::<16>().0.iter_mut())
+                    {
+                        let mix = _mm512_broadcast_i32x4(chunk.mix(top, bottom, wt, wb, sy));
+                        let indices = _mm512_loadu_si512(chunk.indices.as_ptr().cast());
+                        let pairs = _mm512_shuffle_epi8(mix, indices);
+                        let weights = _mm512_loadu_si512(chunk.weights.as_ptr().cast());
+                        let values = _mm512_sra_epi32(_mm512_madd_epi16(pairs, weights), sx);
+                        _mm512_storeu_si512(out.as_mut_ptr().cast(), values);
+                    }
+                }
+            }
+        }
+
+        impl Chunk {
+            #[inline(always)]
+            unsafe fn mix(
+                &self,
+                top: &[i16],
+                bottom: &[i16],
+                wt: i16,
+                wb: i16,
+                sy: __m128i,
+            ) -> __m128i {
+                use std::arch::x86_64::{
+                    _mm_add_epi16, _mm_mullo_epi16, _mm_set1_epi16, _mm_sra_epi16,
+                };
+                let load = |row: &[i16]| _mm_loadu_si128(row.as_ptr().add(self.start).cast());
+                _mm_sra_epi16(
+                    _mm_add_epi16(
+                        _mm_mullo_epi16(_mm_set1_epi16(wt), load(top)),
+                        _mm_mullo_epi16(_mm_set1_epi16(wb), load(bottom)),
+                    ),
+                    sy,
+                )
+            }
+        }
 
         fn has_avx512() -> bool {
             static FLAG: OnceLock<bool> = OnceLock::new();
@@ -6624,6 +7026,8 @@ mod row {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    pub(super) use imp::Interpolation;
     pub(super) use imp::{
         Prepared, extended, extended_pair, extended_sad, extended_sad_pair, fast, fast_pair,
         fast_sad, fast_sad_pair, fill, fill_block, no_mask, no_mask_pair, no_mask_sad,
