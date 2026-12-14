@@ -192,3 +192,24 @@ fn clamp_i32_128(value: i128) -> i32 {
         i32::MAX
     })
 }
+
+pub fn same_pixels(
+    (left, a): (&[u8], usize),
+    (right, b): (&[u8], usize),
+    width: usize,
+    height: usize,
+) -> bool {
+    if width == 0 || height == 0 || a < width || b < width {
+        return false;
+    }
+    let fits = |stride: usize, len: usize| {
+        (height - 1).saturating_mul(stride).saturating_add(width) <= len
+    };
+    if !fits(a, left.len()) || !fits(b, right.len()) {
+        return false;
+    }
+    if a == width && b == width {
+        return left[..width * height] == right[..width * height];
+    }
+    (0..height).all(|y| left[y * a..y * a + width] == right[y * b..y * b + width])
+}

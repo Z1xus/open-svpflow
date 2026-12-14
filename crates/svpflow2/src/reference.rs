@@ -292,6 +292,34 @@ impl FilterState {
         }
     }
 
+    unsafe fn identical(
+        &self,
+        api: &frame::PlaneApi,
+        source: vs::ConstRaw,
+        next: vs::ConstRaw,
+    ) -> bool {
+        let bytes = if crate::video_format::source_depth(&self.video_info) > 8 {
+            2
+        } else {
+            1
+        };
+        (0..3).all(|plane| {
+            let (x, y) = if plane == 0 { (1, 1) } else { self.chroma() };
+            let width = (self.video_info.width / x) as usize * bytes;
+            let height = (self.video_info.height / y) as usize;
+            let read = |frame| unsafe { api.read_plane(frame, plane, height) };
+            let (Some((a, sa, la)), Some((b, sb, lb))) = (read(source), read(next)) else {
+                return false;
+            };
+            svpflow_core::frame_math::same_pixels(
+                (unsafe { slice::from_raw_parts(a, la) }, sa),
+                (unsafe { slice::from_raw_parts(b, lb) }, sb),
+                width,
+                height,
+            )
+        })
+    }
+
     fn repeat(&self, fetch: &Fetch, api: &frame::PlaneApi, k: i32, threshold: f64) -> bool {
         if k < 1 || k >= self.video_info.num_frames {
             return false;
@@ -945,25 +973,17 @@ impl FilterState {
             return std::ptr::null();
         }
         let copy = engine::copy_choice(&params, phase, class, self.options.debug_vectors());
-        let loaded_field = if copy.is_none()
-            && params.fast >= 1
-            && blend.is_none()
-            && self.image.is_none()
-            && self.options.mask_still().is_none()
-            && self.options.mask_peel().is_none()
-            && !self.options.debug_qmap()
-            && !self.options.debug_qmode()
-            && !self.options.debug_tt()
-        {
-            Some(field())
-        } else {
-            None
-        };
         let copy = copy.or_else(|| {
-            loaded_field
-                .as_ref()
-                .filter(|loaded| class != 3 && loaded.is_static())
-                .map(|_| phase > 127)
+            (params.fast >= 1
+                && blend.is_none()
+                && self.image.is_none()
+                && self.options.mask_still().is_none()
+                && self.options.mask_peel().is_none()
+                && !self.options.debug_qmap()
+                && !self.options.debug_qmode()
+                && !self.options.debug_tt()
+                && unsafe { self.identical(&api, source, next_source) })
+            .then_some(phase > 127)
         });
         if let Some(use_next) = copy {
             let (selected, other) = if use_next {
@@ -988,7 +1008,7 @@ impl FilterState {
             }
             fetch.drop(other);
             if !output.is_null() && engine::needs_vectors(phase) {
-                let field = loaded_field.unwrap_or_else(field);
+                let field = field();
                 unsafe {
                     self.reference_overlays(
                         &api,
@@ -1006,7 +1026,7 @@ impl FilterState {
             return output;
         }
         let (use_fwd, use_bwd, force13) = engine::directions(&params, phase, class);
-        let field = loaded_field.unwrap_or_else(field);
+        let field = field();
         let gpu_failed = std::cell::Cell::new(false);
         let calculate = |cpu| unsafe {
             self.reference_calculate(

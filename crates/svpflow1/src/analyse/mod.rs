@@ -84,7 +84,7 @@ pub(crate) fn analyse(
         } else {
             [Some(region0), (params.vectors == 3).then_some(region1)]
         };
-        if params.fast.level >= 1 && frames_static(first, second) {
+        if params.fast.level >= 1 && frames_static(first, second, params.fast.chroma_sad()) {
             let [out0, out1] = outputs;
             if let Some(out) = out0 {
                 fill_static_output(params, first, out);
@@ -254,36 +254,26 @@ fn cpu_search_stages(
     }
 }
 
-fn frames_static(first: &SuperFrameView<'_>, second: &SuperFrameView<'_>) -> bool {
-    let left = first.level(0).y;
-    let right = second.level(0).y;
-    let (width, height) = (left.width.min(right.width), left.height.min(right.height));
-    if width <= 0 || height <= 0 {
-        return false;
-    }
-    let (ad, bd) = (left.data(), right.data());
-    let (ap, bp) = (left.pitch, right.pitch);
-    let (ab, bb) = (left.base(), right.base());
-    let (wu, hu) = (width as usize, height as usize);
-    if ab + (hu - 1) * ap + wu > ad.len() || bb + (hu - 1) * bp + wu > bd.len() {
-        return false;
-    }
-    for phase in [0usize, 8usize] {
-        let mut row = phase;
-        while row < hu {
-            let ra = &ad[ab + row * ap..];
-            let rb = &bd[bb + row * bp..];
-            let mut col = phase;
-            while col < wu {
-                if ra[col] != rb[col] {
-                    return false;
-                }
-                col += 16;
-            }
-            row += 16;
-        }
-    }
-    true
+fn frames_static(first: &SuperFrameView<'_>, second: &SuperFrameView<'_>, chroma: bool) -> bool {
+    let a = first.level(0);
+    let b = second.level(0);
+    let same = |left: planes::PlaneView<'_>, right: planes::PlaneView<'_>| {
+        left.width == right.width
+            && left.height == right.height
+            && svpflow_core::frame_math::same_pixels(
+                (
+                    left.data().get(left.base()..).unwrap_or_default(),
+                    left.pitch,
+                ),
+                (
+                    right.data().get(right.base()..).unwrap_or_default(),
+                    right.pitch,
+                ),
+                left.width as usize,
+                left.height as usize,
+            )
+    };
+    same(a.y, b.y) && (!chroma || same(a.u, b.u) && same(a.v, b.v))
 }
 
 fn fill_static_output(params: &AnalyseParams, frame: &SuperFrameView<'_>, out: &mut [u32]) {
