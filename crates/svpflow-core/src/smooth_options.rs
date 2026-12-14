@@ -691,7 +691,7 @@ impl Default for GpuOptions {
     fn default() -> Self {
         Self {
             render_cpu: false,
-            id: 0,
+            id: -1,
             qn: 2,
             api: 0,
         }
@@ -852,7 +852,7 @@ impl GpuOptions {
     fn from_value(value: &Value) -> Self {
         Self {
             render_cpu: value.string_at(&["render"]) == Some("null"),
-            id: value.int_at(&["gpuid"]).unwrap_or(0),
+            id: value.int_at(&["gpuid"]).unwrap_or(-1),
             qn: value.int_at(&["gpu_qn"]).unwrap_or(2).max(1),
             api: gpu_api(value.int_at(&["api"]).unwrap_or(0)),
         }

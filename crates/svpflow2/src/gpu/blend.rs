@@ -649,24 +649,7 @@ impl GpuContext {
                     usize::try_from(params.height).ok()?,
                 ];
                 let wait = if plane == 0 { &waits[..] } else { &[] };
-                if self.note((self.cl.EnqueueNDRangeKernel)(
-                    queue,
-                    kernel,
-                    2,
-                    std::ptr::null(),
-                    global.as_ptr(),
-                    std::ptr::null(),
-                    ClUint::try_from(wait.len()).ok()?,
-                    if wait.is_empty() {
-                        std::ptr::null()
-                    } else {
-                        wait.as_ptr().cast()
-                    },
-                    std::ptr::null_mut(),
-                )) != CL_SUCCESS
-                {
-                    return None;
-                }
+                self.enqueue_pixels(queue, kernel, global, wait, std::ptr::null_mut())?;
             }
             (self.cl.Flush)(queue);
         }

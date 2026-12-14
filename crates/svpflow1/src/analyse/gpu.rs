@@ -8,10 +8,9 @@ use svpflow_host::context::{
 };
 use svpflow_host::hardware::{GpuProfile, GpuVendor};
 use svpflow_host::opencl::{
-    CL_DEVICE_EXTENSIONS, CL_DEVICE_TYPE_GPU, CL_FALSE,
-    CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, CL_MAP_READ, CL_MEM_ALLOC_HOST_PTR,
-    CL_MEM_READ_WRITE, CL_SUCCESS, CL_TRUE, ClInt, ClUint, FnKernelInfo, FnRelease, Handle,
-    OpenCl as CoreCl,
+    CL_DEVICE_EXTENSIONS, CL_FALSE, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, CL_MAP_READ,
+    CL_MEM_ALLOC_HOST_PTR, CL_MEM_READ_WRITE, CL_SUCCESS, CL_TRUE, ClInt, ClUint, FnKernelInfo,
+    FnRelease, Handle, OpenCl as CoreCl,
 };
 
 type FnFillBuffer = unsafe extern "C" fn(
@@ -483,28 +482,7 @@ impl RefineGpu {
 
     unsafe fn new() -> Option<Self> {
         let cl = unsafe { OpenCl::load().ok()? };
-        let mut count = 0;
-        if unsafe { (cl.GetPlatformIDs)(0, std::ptr::null_mut(), &raw mut count) } != CL_SUCCESS {
-            return None;
-        }
-        let mut platforms = vec![std::ptr::null_mut(); count as usize];
-        unsafe { (cl.GetPlatformIDs)(count, platforms.as_mut_ptr(), &raw mut count) };
-        for platform in platforms {
-            let mut device = std::ptr::null_mut();
-            let mut found = 0;
-            if unsafe {
-                (cl.GetDeviceIDs)(
-                    platform,
-                    CL_DEVICE_TYPE_GPU,
-                    1,
-                    &raw mut device,
-                    &raw mut found,
-                )
-            } != CL_SUCCESS
-                || found == 0
-            {
-                continue;
-            }
+        for device in unsafe { cl.gpu_devices(None) } {
             let mut err = 0;
             let context = svpflow_host::context::shared(device, || {
                 let context = unsafe {

@@ -3,8 +3,8 @@ use core::ffi::c_void;
 use crate::opencl::{
     CL_DEVICE_EXTENSIONS, CL_DEVICE_GLOBAL_MEM_SIZE, CL_DEVICE_HOST_UNIFIED_MEMORY,
     CL_DEVICE_LOCAL_MEM_SIZE, CL_DEVICE_MAX_COMPUTE_UNITS, CL_DEVICE_MAX_MEM_ALLOC_SIZE,
-    CL_DEVICE_MAX_WORK_GROUP_SIZE, CL_DEVICE_NAME, CL_DEVICE_VENDOR_ID, CL_SUCCESS, ClUint, Handle,
-    OpenCl,
+    CL_DEVICE_MAX_WORK_GROUP_SIZE, CL_DEVICE_NAME, CL_DEVICE_TYPE_GPU, CL_DEVICE_VENDOR_ID,
+    CL_SUCCESS, ClUint, Handle, OpenCl,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +47,44 @@ impl Default for GpuProfile {
     }
 }
 
+impl OpenCl {
+    pub unsafe fn gpu_devices(&self, preferred: Option<usize>) -> Vec<Handle> {
+        let mut count = 0;
+        if unsafe { (self.GetPlatformIDs)(0, std::ptr::null_mut(), &raw mut count) } != CL_SUCCESS
+            || count == 0
+        {
+            return Vec::new();
+        }
+        let mut platforms = vec![std::ptr::null_mut(); count as usize];
+        if unsafe { (self.GetPlatformIDs)(count, platforms.as_mut_ptr(), &raw mut count) }
+            != CL_SUCCESS
+        {
+            return Vec::new();
+        }
+        let mut devices = Vec::new();
+        for platform in platforms.into_iter().filter(|p| !p.is_null()) {
+            let query = |n, ids, found| unsafe {
+                (self.GetDeviceIDs)(platform, CL_DEVICE_TYPE_GPU, n, ids, found)
+            };
+            if query(0, std::ptr::null_mut(), &raw mut count) != CL_SUCCESS || count == 0 {
+                continue;
+            }
+            let mut ids = vec![std::ptr::null_mut(); count as usize];
+            if query(count, ids.as_mut_ptr(), &raw mut count) == CL_SUCCESS {
+                devices.extend(ids.into_iter().filter(|id| !id.is_null()));
+            }
+        }
+        if let Some(index) = preferred.filter(|&index| index < devices.len()) {
+            devices[..=index].rotate_right(1);
+        } else if devices.len() > 1 {
+            devices.sort_by_key(|&id| unsafe {
+                device_u32(self, id, CL_DEVICE_HOST_UNIFIED_MEMORY).unwrap_or(1)
+            });
+        }
+        devices
+    }
+}
+
 impl GpuProfile {
     pub unsafe fn probe(cl: &OpenCl, device: Handle) -> Self {
         let vendor_id = unsafe { device_u32(cl, device, CL_DEVICE_VENDOR_ID) }.unwrap_or(0);
@@ -78,7 +116,7 @@ impl GpuProfile {
             .unwrap_or(32usize << 10);
         let max_work_group = unsafe { device_usize(cl, device, CL_DEVICE_MAX_WORK_GROUP_SIZE) }
             .unwrap_or(256)
-            .max(64);
+            .max(1);
         let unified_memory = vendor == GpuVendor::Apple
             || unsafe { device_u32(cl, device, CL_DEVICE_HOST_UNIFIED_MEMORY) }.unwrap_or(0) != 0;
         let has_fp16 = extensions.contains("cl_khr_fp16");
@@ -151,6 +189,7 @@ impl GpuProfile {
             self.preferred_warp
         };
         let (lx, ly) = match (self.vendor, warp) {
+            (GpuVendor::Nvidia, _) => (8, 8),
             (GpuVendor::Intel, 8 | 16) => (16, 8),
             _ => (16, 16),
         };

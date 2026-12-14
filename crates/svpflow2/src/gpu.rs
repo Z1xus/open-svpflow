@@ -4,9 +4,9 @@ use core::ffi::c_void;
 use std::ffi::CString;
 
 use svpflow_host::context::{finish_source, has_shared_ptr, lookup_source, plane_fingerprint};
-use svpflow_host::hardware::GpuProfile;
+use svpflow_host::hardware::{GpuProfile, GpuVendor};
 use svpflow_host::opencl::{
-    CL_DEVICE_TYPE_GPU, CL_FALSE, CL_MAP_READ, CL_MEM_ALLOC_HOST_PTR, CL_MEM_COPY_HOST_PTR,
+    CL_FALSE, CL_MAP_READ, CL_MEM_ALLOC_HOST_PTR, CL_MEM_COPY_HOST_PTR,
     CL_MEM_OBJECT_ALLOCATION_FAILURE, CL_MEM_READ_WRITE, CL_OUT_OF_HOST_MEMORY,
     CL_OUT_OF_RESOURCES, CL_SUCCESS, CL_TRUE, ClImageFormat, ClInt, ClUint, FnCreateImage,
     FnCreateImage2D, FnEnqueueReadBufferRect, FnEnqueueWriteImage, FnGetProgramBuildInfo,
@@ -80,6 +80,8 @@ const CL_MAP_WRITE: u64 = 1 << 1;
 const CL_PROGRAM_BUILD_LOG: ClUint = 0x1183;
 const CL_R: ClUint = 0x10B0;
 const CL_RGBA: ClUint = 0x10B5;
+const CL_INVALID_WORK_GROUP_SIZE: ClInt = -54;
+const CL_INVALID_WORK_ITEM_SIZE: ClInt = -55;
 const CL_UNORM_INT8: ClUint = 0x10D2;
 const CL_UNORM_INT16: ClUint = 0x10D3;
 const CL_HALF_FLOAT: ClUint = 0x10DD;
@@ -473,46 +475,7 @@ impl GpuContext {
     ) -> Result<Self, String> {
         let cl = unsafe { OpenCl::load()? };
 
-        let mut num_plat = 0u32;
-        if unsafe { (cl.GetPlatformIDs)(0, std::ptr::null_mut(), &raw mut num_plat) } != CL_SUCCESS
-            || num_plat == 0
-        {
-            return Err("no OpenCL platforms".into());
-        }
-        let mut plats = vec![std::ptr::null_mut(); num_plat as usize];
-        unsafe { (cl.GetPlatformIDs)(num_plat, plats.as_mut_ptr(), &raw mut num_plat) };
-        let want = u32::try_from(gpuid.max(0)).unwrap_or(0);
-        for plat in plats {
-            let mut num_dev = 0u32;
-            if unsafe {
-                (cl.GetDeviceIDs)(
-                    plat,
-                    CL_DEVICE_TYPE_GPU,
-                    0,
-                    std::ptr::null_mut(),
-                    &raw mut num_dev,
-                )
-            } != CL_SUCCESS
-                || num_dev == 0
-            {
-                continue;
-            }
-            let mut devs = vec![std::ptr::null_mut(); num_dev as usize];
-            unsafe {
-                (cl.GetDeviceIDs)(
-                    plat,
-                    CL_DEVICE_TYPE_GPU,
-                    num_dev,
-                    devs.as_mut_ptr(),
-                    &raw mut num_dev,
-                );
-            }
-            let idx = if (want as usize) < devs.len() {
-                want as usize
-            } else {
-                0
-            };
-            let device = devs[idx];
+        for device in unsafe { cl.gpu_devices(usize::try_from(gpuid).ok()) } {
             let Some(&Shared {
                 context,
                 program,
@@ -551,7 +514,7 @@ impl GpuContext {
                 }
             }
             if units.is_empty() {
-                return Err("no render units".into());
+                continue;
             }
             let linear_name = CString::new("linear_luma").map_err(|_| "nul")?;
             let mut kerr = 0;
@@ -589,7 +552,7 @@ impl GpuContext {
                         }
                     }
                 }
-                return Err("linear-luma render unit unavailable".into());
+                continue;
             }
             let mut cache_resources = vec![std::sync::Mutex::new(CacheResources {
                 kernel: linear_kernel,
@@ -1625,6 +1588,48 @@ impl GpuContext {
         Some(k)
     }
 
+    unsafe fn enqueue_pixels(
+        &self,
+        queue: ClCommandQueue,
+        kernel: ClKernel,
+        size: [usize; 2],
+        waits: &[ClEvent],
+        event: *mut ClEvent,
+    ) -> Option<()> {
+        let count = ClUint::try_from(waits.len()).ok()?;
+        let wait = if waits.is_empty() {
+            std::ptr::null()
+        } else {
+            waits.as_ptr().cast()
+        };
+        let submit = |global: [usize; 2], local| unsafe {
+            (self.cl.EnqueueNDRangeKernel)(
+                queue,
+                kernel,
+                2,
+                std::ptr::null(),
+                global.as_ptr(),
+                local,
+                count,
+                wait,
+                event.cast(),
+            )
+        };
+        if self.profile.vendor == GpuVendor::Nvidia {
+            let local = self.profile.workgroup_2d(size[0], size[1], 0);
+            let global = std::array::from_fn(|i| size[i].next_multiple_of(local[i]));
+            match submit(global, local.as_ptr()) {
+                CL_SUCCESS => return Some(()),
+                CL_OUT_OF_RESOURCES | CL_INVALID_WORK_GROUP_SIZE | CL_INVALID_WORK_ITEM_SIZE => {}
+                code => {
+                    self.note(code);
+                    return None;
+                }
+            }
+        }
+        (self.note(submit(size, std::ptr::null())) == CL_SUCCESS).then_some(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn enqueue_plane(
         &self,
@@ -1656,24 +1661,7 @@ impl GpuContext {
             } else {
                 [width, height]
             };
-            if self.note((self.cl.EnqueueNDRangeKernel)(
-                q,
-                k,
-                2,
-                std::ptr::null(),
-                global.as_ptr(),
-                std::ptr::null(),
-                ClUint::try_from(waits.len()).ok()?,
-                if waits.is_empty() {
-                    std::ptr::null()
-                } else {
-                    waits.as_ptr().cast()
-                },
-                event.cast(),
-            )) != CL_SUCCESS
-            {
-                return None;
-            }
+            self.enqueue_pixels(q, k, global, waits, event)?;
         }
         Some(())
     }
