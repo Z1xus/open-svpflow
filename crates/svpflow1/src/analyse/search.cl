@@ -1518,26 +1518,19 @@ void search(__global const uchar *sY_, __global const uchar *sU_, __global const
     }
     if (act && gr == 0) {
         int rx, ry, rsad, rmin;
-        bool wrote = false;
-        if (do_ex) {
-            if (bk != IMAX) {
-                rx = cvx + bk % (2 * rst + 1) - rst;
-                ry = cvy + bk / (2 * rst + 1) - rst;
-                rsad = bsl + bsc;
-                rmin = bcost;
-            } else {
-                rx = cvx; ry = cvy; rsad = craw; rmin = craw;
-            }
-            wrote = true;
+        if (bk != IMAX) {
+            rx = cvx + bk % (2 * rst + 1) - rst;
+            ry = cvy + bk / (2 * rst + 1) - rst;
+            rsad = bsl + bsc;
+            rmin = bcost;
         } else {
-            const int4 old = rin[b];
-            rx = LO(old.x); ry = HI(old.x); rsad = old.y; rmin = old.z;
+            rx = cvx; ry = cvy; rsad = craw; rmin = craw;
         }
         rout[ob] = (int4)(PK(rx, ry), rsad, rmin, 0);
         dout[ob] = PK(rx, ry) != PK(LO(pv.x), HI(pv.x));
         cen[ob] = (int4)(PK(cvx, cvy), craw, cmin, 0);
         aux[ob] = (int4)(PK(cxp, cyp), lambda, radius, avg_l);
-        if (wrote) emit(out, ob, rx, ry, rsad, avg_l, q[P_DIAG]);
+        emit(out, ob, rx, ry, rsad, avg_l, q[P_DIAG]);
     }
 }
 #else
@@ -2213,20 +2206,14 @@ void search(__global const uchar *sY_, __global const uchar *sU_, __global const
 
     if (l == 0) {
         int rx, ry, rsad, rmin;
-        bool wrote = false;
-        if (do_ex) {
-            if (bk != IMAX) {
-                rx = bx + bk % n - rst;
-                ry = by + bk / n - rst;
-                rsad = bsl + bsc;
-                rmin = bcost;
-            } else {
-                rx = bx; ry = by; rsad = craw; rmin = craw;
-            }
-            wrote = true;
-        } else if (DONTV) {
+        const bool wrote = pass == 0 || found || DONTV;
+        if (bk != IMAX) {
+            rx = bx + bk % n - rst;
+            ry = by + bk / n - rst;
+            rsad = bsl + bsc;
+            rmin = bcost;
+        } else if (wrote) {
             rx = cvx; ry = cvy; rsad = craw; rmin = craw;
-            wrote = true;
         } else {
             int4 old = rin[b];
             rx = LO(old.x); ry = HI(old.x); rsad = old.y; rmin = old.z;
@@ -2237,7 +2224,7 @@ void search(__global const uchar *sY_, __global const uchar *sU_, __global const
         if (pass == 0) {
             cen[ob] = (int4)(PK(cvx, cvy), craw, cmin, 0);
             aux[ob] = (int4)(PK(cxp, cyp), lambda, radius, avg_l);
-        } else if (do_ex) {
+        } else if (found && !DONTV) {
             cen[ob] = (int4)(PK(cvx, cvy), craw, cmin, 0);
         }
         if (wrote) emit(out, ob, rx, ry, rsad, avg_l, q[P_DIAG]);

@@ -827,6 +827,9 @@ impl Session<'_, '_> {
             self.tickets.push((CHAIN_PIN + d, blocks));
             tickets.push(self.tickets.len() - 1);
         }
+        if plan.mirror {
+            self.unit.chain.minsad.tag = 0;
+        }
         self.unit.chain_stale = false;
         Some(tickets)
     }

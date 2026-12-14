@@ -674,7 +674,7 @@ __kernel void mirror_splat2(__global const uint2 *words, __global const int *min
     if (sad == minsad[t]) atomic_min(&minidx[t], i);
 }
 
-__kernel void mirror_verify(__global uint2 *words, __global int *minsad, __global int *minidx,
+__kernel void mirror_verify(__global uint2 *words, __global const int *minsad, __global const int *minidx,
                             __global const uchar *sy, __global const uchar *ry,
                             int8 g0, int8 g1) {
     int i = (int)get_global_id(0);
@@ -732,8 +732,6 @@ __kernel void mirror_verify(__global uint2 *words, __global int *minsad, __globa
     if (best_sad == IMAX) { best_x = 0; best_y = 0; best_sad = 0; }
     int avg = ch_avg_luma(sy, 0, sp, x0, y0, bw, bh);
     words[words_stride + i] = (uint2)(((uint)best_x << 16) + (uint)best_y, ch_pack_score(best_x, best_y, best_sad, avg, diag));
-    minsad[i] = IMAX;
-    minidx[i] = IMAX;
 }
 
 __kernel void mirror_l1_splat1(__global const int4 *out, __global int *minsad, int8 g) {
@@ -761,7 +759,7 @@ __kernel void mirror_l1_splat2(__global const int4 *out, __global const int *min
     if (sad == minsad[t]) atomic_min(&minidx[t], i);
 }
 
-__kernel void mirror_l1_verify(__global int4 *out, __global int *minsad, __global int *minidx,
+__kernel void mirror_l1_verify(__global int4 *out, __global const int *minsad, __global const int *minidx,
                                __global const uchar *sy, __global const uchar *ry,
                                int8 g0, int8 g1) {
     int i = (int)get_global_id(0);
@@ -818,8 +816,6 @@ __kernel void mirror_l1_verify(__global int4 *out, __global int *minsad, __globa
     if (best_sad == IMAX) { best_x = 0; best_y = 0; best_sad = 0; }
     int avg = ch_avg_luma(sy, base_off, sp, x0, y0, bw, bh);
     out[out_stride + i] = (int4)(PK(best_x, best_y), best_sad, (int)(((uint)best_x << 16) + (uint)best_y), (int)ch_pack_score(best_x, best_y, best_sad, avg, diag));
-    minsad[i] = IMAX;
-    minidx[i] = IMAX;
 }
 
 __kernel void upsample_bilateral(__global const int4 *l1_out, __global const uchar *y0, __global const uchar *y1,
