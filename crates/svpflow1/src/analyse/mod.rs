@@ -84,7 +84,7 @@ pub(crate) fn analyse(
         } else {
             [Some(region0), (params.vectors == 3).then_some(region1)]
         };
-        if params.fast.level >= 1 && frames_static(first, second, params.fast.chroma_sad()) {
+        if params.fast.enabled && frames_static(first, second, params.fast.chroma_sad()) {
             let [out0, out1] = outputs;
             if let Some(out) = out0 {
                 fill_static_output(params, first, out);
@@ -95,7 +95,8 @@ pub(crate) fn analyse(
             return words;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let prefer_cpu_overlap = !params.super_params.lean
+        let prefer_cpu_overlap = !params.fast.enabled
+            && !params.super_params.lean
             && params.super_params.pel == 1
             && params.stages.len() == 1
             && params.stages[0].blk_x * params.stages[0].blk_y <= 14_000

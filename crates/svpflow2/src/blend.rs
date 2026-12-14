@@ -158,17 +158,7 @@ impl Plan {
 }
 
 impl BlendState {
-    fn fast_blend_level(&self) -> u8 {
-        if !self.inner.options.fast_blend() {
-            0
-        } else if self.inner.options.fast() >= 3 {
-            2
-        } else {
-            1
-        }
-    }
-
-    fn window_entries(&self, n: i32, single_per_run: bool) -> Vec<(i32, f32)> {
+    fn window_entries(&self, n: i32) -> Vec<(i32, f32)> {
         if !self.inner.options.fast_blend()
             || self.plan.weights.len() <= 5
             || self.inner.options.dedup().is_some()
@@ -200,13 +190,8 @@ impl BlendState {
                 return;
             }
             let total: f32 = run.iter().map(|&(_, w)| w).sum();
-            if total <= 0.0 || (!single_per_run && run.len() <= 2) {
+            if total <= 0.0 || run.len() <= 2 {
                 out.extend_from_slice(run);
-                run.clear();
-                return;
-            }
-            if single_per_run {
-                out.push((centroid(run, total), total));
                 run.clear();
                 return;
             }
@@ -266,7 +251,7 @@ impl BlendState {
         let get_frame = unsafe { vs::table_fn::<vs::GetFrameFilter>(vsapi, vs::GET_FRAME_FILTER) }?;
         let free_frame = unsafe { vs::table_fn::<vs::FreeFrame>(vsapi, vs::FREE_FRAME) };
         let sizes = self.sizes()?;
-        let entries = self.window_entries(n, false);
+        let entries = self.window_entries(n);
         if let Some(sources) = unsafe { self.inner.pure_sources(&entries, frame_ctx, vsapi) }
             && let Some(output) = unsafe {
                 self.blend_sources_cpu(
@@ -293,7 +278,7 @@ impl BlendState {
             self.plan.gamma,
             self.inner.options.adaptive_blend(),
             self.inner.options.fast() >= 1,
-            self.fast_blend_level(),
+            self.inner.options.fast_blend(),
         )?;
         for (frame, weight) in entries {
             job.start(weight);
@@ -396,10 +381,8 @@ impl BlendState {
         let Plan { gamma, divisor, .. } = self.plan;
         let curved = |plane| plane == 0 && gamma.to_bits() != 1.0_f32.to_bits();
         let mut sums = sizes.map(|(width, height)| vec![0.0f32; width * height]);
-        let entries: Vec<(i32, f32)> = if self.inner.options.fast_blend()
-            && self.plan.weights.len() > 5
-        {
-            self.window_entries(n, self.inner.options.fast() >= 3)
+        let entries = if self.inner.options.fast_blend() && self.plan.weights.len() > 5 {
+            self.window_entries(n)
         } else if self.inner.options.adaptive_blend() && self.plan.weights.len() > 7 {
             let stride = if self.plan.weights.len() > 31 { 3 } else { 2 };
             let raw: Vec<(i32, f32)> = self.plan.window(n).collect();

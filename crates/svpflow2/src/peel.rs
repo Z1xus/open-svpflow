@@ -154,22 +154,13 @@ impl Chunks<'_> {
         context: &GpuContext,
         chunk: i64,
         keep: bool,
-        half: bool,
         motions: &(dyn Fn(i32, &[u8]) -> Option<engine::MotionSet> + Sync),
     ) -> Option<Vec<LayerPair>> {
         let chunk = i32::try_from(chunk)
             .ok()
             .filter(|key| self.asked.contains(key))?;
-        let (mut sources, mut vectors) = frames(chunk, self.last);
+        let (sources, vectors) = frames(chunk, self.last);
         let full = usize::try_from(*sources.end() - *sources.start() + 1).unwrap_or(0);
-        if half {
-            let count = *vectors.end() - *vectors.start() + 1;
-            if count >= 8 {
-                let first = *vectors.start() + (count - 6) / 2;
-                vectors = first..=(first + 5);
-                sources = first..=(first + 6);
-            }
-        }
         let (start, first) = (*sources.start(), *vectors.start());
         let sources: Vec<_> = sources.map(|k| (self.get)(self.source, k)).collect();
         let vectors: Vec<_> = vectors.map(|k| (self.get)(self.vectors, k)).collect();
@@ -631,7 +622,7 @@ impl State {
         let context = &gpu.context;
         let data = chunks.data;
         let mut pairs = |key: i64| {
-            chunks.uploaded(context, key, false, false, &|_, payload| {
+            chunks.uploaded(context, key, false, &|_, payload| {
                 Some(decoded(payload, data))
             })
         };
@@ -642,7 +633,6 @@ impl State {
             match context.layer_fit(
                 i64::from(chunk),
                 chunks_last,
-                1,
                 params,
                 gpu.grid,
                 limit,
@@ -866,8 +856,7 @@ unsafe extern "system" fn get_frame(
                     let active_gpu = gpu.filter(|gpu| !gpu.context.cpu_render());
                     let mut missing = match active_gpu {
                         Some(gpu) => {
-                            let mut missing =
-                                gpu.context.layer_hold(chunk, chunks, 1, &mut held.gpu);
+                            let mut missing = gpu.context.layer_hold(chunk, chunks, &mut held.gpu);
                             // the cpu fit needs this chunk when the gpu fit fails
                             missing.push(chunk);
                             missing

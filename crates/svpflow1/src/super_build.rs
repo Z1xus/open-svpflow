@@ -214,7 +214,7 @@ pub(crate) fn build_plane(
             pitch,
             opts.pel as usize,
             upscale,
-            opts.fast() >= 1,
+            opts.fast(),
         );
     }
 }

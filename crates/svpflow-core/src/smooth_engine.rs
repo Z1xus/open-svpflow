@@ -507,7 +507,7 @@ pub fn gpu_params(
         fraction * blend
     };
     let cubic = params.cubic & 1 != 0 && params.fast == 0;
-    let luma_cubic_ref = params.cubic & 2 != 0 && params.fast < 3;
+    let luma_cubic_ref = params.cubic & 2 != 0;
     let chroma_cubic_ref = params.cubic & 2 != 0 && params.fast == 0;
     let linear = gpu_linear(params, width);
     let block = data.effective_block();

@@ -788,10 +788,10 @@ impl DebugOptions {
 
 impl RenderOptions {
     fn from_value(value: &Value) -> Self {
-        let fast = u8::try_from(value.int_at(&["fast"]).unwrap_or(0).clamp(0, 3)).unwrap_or(0);
-        let fast_gpu = value.bool_at(&["fast_gpu"]).unwrap_or(fast >= 2);
-        let fast_blend = value.bool_at(&["fast_blend"]).unwrap_or(fast >= 2);
-        let fast_cpu = value.bool_at(&["fast_cpu"]).unwrap_or(fast >= 2);
+        let fast = u8::from(value.fast());
+        let fast_gpu = value.bool_at(&["fast_gpu"]).unwrap_or(false);
+        let fast_blend = value.bool_at(&["fast_blend"]).unwrap_or(false);
+        let fast_cpu = value.bool_at(&["fast_cpu"]).unwrap_or(false);
         let fast_flags =
             u8::from(fast_gpu) | (u8::from(fast_blend) << 1) | (u8::from(fast_cpu) << 2);
         Self {
@@ -828,20 +828,21 @@ impl HdrOptions {
 
 impl NvofOptions {
     fn from_value(value: &Value) -> Self {
-        let top_fast = u8::try_from(value.int_at(&["fast"]).unwrap_or(0).clamp(0, 3)).unwrap_or(0);
-        let fast = value.int_at(&["nvof", "fast"]).map_or(top_fast, |v| {
-            u8::try_from(v.clamp(0, 3)).unwrap_or(0)
-        });
-        let mirror = value.bool_at(&["nvof", "mirror"]).unwrap_or(fast >= 1);
-        let scale = value.int_at(&["nvof", "scale"]).map_or(
-            if fast >= 2 { 2 } else { 1 },
-            |v| if v >= 2 { 2 } else { 1 },
+        let fast = u8::from(
+            value
+                .int_at(&["nvof", "fast"])
+                .map_or_else(|| value.fast(), |v| v > 0),
         );
+        let mirror = value.bool_at(&["nvof", "mirror"]).unwrap_or(fast >= 1);
         Self {
             q: value.int_at(&["nvof", "q"]).unwrap_or(2).min(2),
             gpuid: value.int_at(&["nvof", "gpuid"]).unwrap_or(0),
             fast,
-            scale,
+            scale: if value.int_at(&["nvof", "scale"]).unwrap_or(1) >= 2 {
+                2
+            } else {
+                1
+            },
             mirror,
         }
     }

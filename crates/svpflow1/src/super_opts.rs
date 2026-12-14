@@ -18,25 +18,18 @@ pub(crate) struct SuperOpts {
 }
 
 impl SuperOpts {
-    pub(crate) const fn fast(self) -> u8 {
-        self.fast_flags & 0x03
+    pub(crate) const fn fast(self) -> bool {
+        self.fast_flags & 1 != 0
     }
 
     pub(crate) const fn fast_box(self) -> bool {
-        self.fast_flags & 0x04 != 0
-    }
-
-    pub(crate) const fn luma_only(self) -> bool {
-        self.fast() >= 2 && self.gpu != 0
+        self.fast_flags & 2 != 0
     }
 
     pub(crate) fn from_opt(opt: Option<&Value>, width: i32, height: i32) -> Result<Self, String> {
-        let fast = opt
-            .and_then(|v| v.int_at(&["fast"]))
-            .unwrap_or(0)
-            .clamp(0, 3) as u8;
+        let fast = opt.is_some_and(Value::fast);
         let explicit_pel = opt.and_then(|v| v.int_at(&["pel"]));
-        let pel = explicit_pel.unwrap_or(if fast >= 2 { 1 } else { 2 }) as i32;
+        let pel = explicit_pel.unwrap_or(if fast { 1 } else { 2 }) as i32;
         if !matches!(pel, 1 | 2 | 4) {
             return Err("SVSuper: pel has to be 1 or 2 or 4".into());
         }
@@ -45,11 +38,11 @@ impl SuperOpts {
             return Err("SVSuper: gpu has to be 0 or 1 or 2".into());
         }
         let explicit_scale_down = opt.and_then(|v| v.int_at(&["scale", "down"]));
-        let fast_box = fast >= 1 && explicit_scale_down.is_none();
+        let fast_box = fast && explicit_scale_down.is_none();
         let scale_down = explicit_scale_down
             .unwrap_or(i64::from(DEFAULT_SCALE_DOWN)) as i32;
         let explicit_scale_up = opt.and_then(|v| v.int_at(&["scale", "up"]));
-        let mut scale_up = explicit_scale_up.unwrap_or(if fast >= 1 { 0 } else { 2 }) as i32;
+        let mut scale_up = explicit_scale_up.unwrap_or(if fast { 0 } else { 2 }) as i32;
 
         if gpu != 0 {
             scale_up = 0;
@@ -75,7 +68,7 @@ impl SuperOpts {
             full,
             rc,
             lean,
-            fast_flags: fast | (u8::from(fast_box) << 2),
+            fast_flags: u8::from(fast) | (u8::from(fast_box) << 1),
             levels,
             width,
             height,
@@ -113,9 +106,7 @@ impl SuperOpts {
     }
 
     fn level_flags(&self) -> u8 {
-        (u8::from(self.luma_only()) << 5)
-            | (u8::from(self.scale_down != DEFAULT_SCALE_DOWN) << 6)
-            | (u8::from(self.lean) << 7)
+        (u8::from(self.scale_down != DEFAULT_SCALE_DOWN) << 6) | (u8::from(self.lean) << 7)
     }
 
     pub(crate) fn super_height(&self) -> i32 {

@@ -11,7 +11,7 @@ pub(crate) const FAST_MIRROR: u8 = 1 << 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FastOpts {
-    pub(crate) level: u8,
+    pub(crate) enabled: bool,
     pub(crate) flags: u8,
     pub(crate) stride_sad: u8,
     pub(crate) start_level: u8,
@@ -45,12 +45,12 @@ impl FastOpts {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) const fn gpu_sweeps(self) -> usize {
-        if self.level >= 2 {
-            1
-        } else if self.early_exit() {
-            2
-        } else {
+        if !self.early_exit() {
             4
+        } else if self.enabled {
+            1
+        } else {
+            2
         }
     }
 }
@@ -428,34 +428,13 @@ impl AnalyseParams {
             });
         }
 
-        let fast_level = int(&["fast"], 0).clamp(0, 3) as u8;
-        let chroma_sad = !sp.luma_only && flag(&["chroma_sad"], fast_level < 2);
-        let stride_sad = if int(&["stride_sad"], if fast_level >= 2 { 2 } else { 1 }) >= 2 {
-            2u8
-        } else {
-            1u8
-        };
-        let early_exit = flag(&["early_exit"], fast_level >= 1);
-        let sad_gated_satd = flag(&["sad_gated_satd"], fast_level >= 1);
-        let mirror = flag(&["mirror"], fast_level >= 2) && vectors == 3;
-        let default_start = if fast_level >= 3
-            && sp.width >= 640
-            && sp.height >= 360
-            && levels >= 2
-            && gpu_mode != 2
-        {
-            1
-        } else {
-            0
-        };
-        let start_level = if int(&["start_level"], default_start) >= 1
-            && levels >= 2
-            && gpu_mode != 2
-        {
-            1u8
-        } else {
-            0u8
-        };
+        let enabled = options.is_some_and(Value::fast);
+        let chroma_sad = !sp.luma_only && flag(&["chroma_sad"], true);
+        let stride_sad = if int(&["stride_sad"], 1) >= 2 { 2 } else { 1 };
+        let early_exit = flag(&["early_exit"], enabled);
+        let sad_gated_satd = flag(&["sad_gated_satd"], enabled);
+        let mirror = flag(&["mirror"], false) && vectors == 3;
+        let start_level = u8::from(int(&["start_level"], 0) >= 1 && levels >= 2 && gpu_mode != 2);
         let mut fast_flags = 0u8;
         if !chroma_sad {
             fast_flags |= FAST_NO_CHROMA;
@@ -473,12 +452,12 @@ impl AnalyseParams {
             fast_flags |= FAST_MIRROR;
         }
         let fast = FastOpts {
-            level: fast_level,
+            enabled,
             flags: fast_flags,
             stride_sad,
             start_level,
         };
-        let default_exact = fast_level == 0 && fast_flags == 0 && start_level == 0;
+        let default_exact = !enabled && fast_flags == 0 && start_level == 0;
 
         Ok(Self {
             super_params: sp,

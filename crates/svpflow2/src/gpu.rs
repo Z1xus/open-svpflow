@@ -1372,7 +1372,7 @@ impl GpuContext {
                         "#define FAST_OCC {}\n#define FAST_GPU {}\n#define FAST_BLEND {}\n",
                         (variant >> 19) & 1,
                         (variant >> 20) & 1,
-                        (variant >> 21) & 3,
+                        (variant >> 21) & 1,
                     )
                 } else {
                     String::new()
@@ -2507,17 +2507,9 @@ inline float linear_source_sample_f(
 
 inline int fast_blend_want(float travel, int is_chroma) {
     if (is_chroma) {
-#if FAST_BLEND >= 2
-        return 1;
-#else
         return travel < 1.0f ? 1 : (travel < 3.0f ? 2 : 4);
-#endif
     }
-#if FAST_BLEND >= 2
-    return travel < 0.75f ? 1 : (travel < 2.5f ? 2 : 4);
-#else
     return travel < 0.5f ? 1 : (travel < 1.75f ? 2 : (travel < 4.0f ? 4 : 8));
-#endif
 }
 #endif
 
@@ -3079,16 +3071,9 @@ inline float blend_value(
 #if FAST_BLEND
 inline float fast_blend_tap(
     read_only image2d_t source_f, read_only image2d_t source_b, const Params *p,
-    float4 vector, float4 mask, float ref_f0, float ref_b0, float pf, int is_chroma)
+    float4 vector, float4 mask, float ref_f0, float ref_b0, float pf)
 {
     float time = pf * 0.00390625f;
-#if FAST_BLEND >= 2
-    if (is_chroma) {
-        return pf <= 128.0f
-            ? linear_source_sample_f(source_f, p, vector.x, vector.w, pf)
-            : linear_source_sample_f(source_b, p, vector.z, vector.y, 256.0f - pf);
-    }
-#endif
     float ref_f = linear_source_sample_f(source_f, p, vector.x, vector.w, pf);
     float ref_b = linear_source_sample_f(source_b, p, vector.z, vector.y, 256.0f - pf);
 #if ALGO == 1
@@ -3189,7 +3174,7 @@ inline float fuse_slot(
             }
             pf = wsum > 0.0f ? (psum / wsum) : (float)steps.phase[s0];
         }
-        float result = fast_blend_tap(source_f, source_b, &p, vector, mask, ref_f0, ref_b0, pf, is_chroma);
+        float result = fast_blend_tap(source_f, source_b, &p, vector, mask, ref_f0, ref_b0, pf);
         total += wsum * blend_round(result, &p, 0, x, y);
     }
     return total;
@@ -3592,7 +3577,7 @@ kernel void blend_frame(
             } else
 #endif
             {
-                result = fast_blend_tap(source_f, source_b, &p, vector, fb_mask, ref_f0, ref_b0, pf, fb_chroma);
+                result = fast_blend_tap(source_f, source_b, &p, vector, fb_mask, ref_f0, ref_b0, pf);
 #if HAS_SAD
                 float4 m = layer_sample(masks, field_position, sad_idx);
                 result = mix(result, mix(ref_f0, ref_b0, steps.sad_blend[sad_idx]), fmax(m.w, m.x));
@@ -3712,7 +3697,7 @@ kernel void blend_frame(
             }
             pf = wsum > 0.0f ? (psum / wsum) : (float)steps.phase[s0];
         }
-        float result = fast_blend_tap(source_f, source_b, &p, vector, fb_mask, ref_f0, ref_b0, pf, fb_chroma);
+        float result = fast_blend_tap(source_f, source_b, &p, vector, fb_mask, ref_f0, ref_b0, pf);
 #if HAS_SAD
         float4 m = layer_sample(masks, field_position, sad_idx);
         result = mix(result, mix(ref_f0, ref_b0, steps.sad_blend[sad_idx]), fmax(m.w, m.x));

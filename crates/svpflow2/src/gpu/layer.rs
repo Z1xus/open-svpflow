@@ -181,15 +181,8 @@ impl GpuContext {
         Some(model)
     }
 
-    pub fn layer_hold(
-        &self,
-        chunk: i32,
-        last: i32,
-        step: i32,
-        held: &mut LayerHeld,
-    ) -> Vec<i32> {
-        let step = step.max(1);
-        let near = [chunk - step, chunk, chunk + step]
+    pub fn layer_hold(&self, chunk: i32, last: i32, held: &mut LayerHeld) -> Vec<i32> {
+        let near = [chunk - 1, chunk, chunk + 1]
             .into_iter()
             .filter(|&c| c >= 0 && c <= last);
         let Ok(state) = self.layer.lock() else {
@@ -387,7 +380,6 @@ impl GpuContext {
         &self,
         chunk: i64,
         last: i64,
-        step: i64,
         params: &[KernelParams; 3],
         grid: (usize, usize),
         limit: f32,
@@ -399,11 +391,9 @@ impl GpuContext {
         if self.depth > 8 {
             return Ok(None);
         }
-        self.fit_chunk(
-            chunk, last, step, params, grid, limit, proof, strict, held, pairs,
-        )
-        .map(Some)
-        .ok_or(Failed)
+        self.fit_chunk(chunk, last, params, grid, limit, proof, strict, held, pairs)
+            .map(Some)
+            .ok_or(Failed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -411,7 +401,6 @@ impl GpuContext {
         &self,
         chunk: i64,
         last: i64,
-        step: i64,
         params: &[KernelParams; 3],
         grid: (usize, usize),
         limit: f32,
@@ -433,8 +422,7 @@ impl GpuContext {
         } else {
             (3, 2)
         };
-        let step = step.max(1);
-        let keys = [chunk - step, chunk, chunk + step];
+        let keys = [chunk - 1, chunk, chunk + 1];
         let missing = {
             let mut state = self.layer.lock().ok()?;
             if let Some(fit) = state.cached(chunk, fit_cap) {

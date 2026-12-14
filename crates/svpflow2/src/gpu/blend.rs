@@ -222,15 +222,15 @@ impl BlendJob {
     }
 
     pub fn is_adaptive(&self) -> bool {
-        self.adaptive || self.fast_blend() > 0
+        self.adaptive || self.fast_blend()
     }
 
-    const fn fast_blend(&self) -> u8 {
-        self.fast_flags & 3
+    const fn fast_blend(&self) -> bool {
+        self.fast_flags & 1 != 0
     }
 
     const fn fast_occ(&self) -> bool {
-        self.fast_flags & 4 != 0
+        self.fast_flags & 2 != 0
     }
 }
 
@@ -435,7 +435,7 @@ impl GpuContext {
         gamma: f32,
         adaptive: bool,
         fast_occ: bool,
-        fast_blend: u8,
+        fast_blend: bool,
     ) -> Option<BlendJob> {
         if self.depth > 8 || self.cl.CreateImage.is_none() {
             return None;
@@ -488,7 +488,7 @@ impl GpuContext {
             fuse: self.fuse_fits && gamma.to_bits() == 1.0_f32.to_bits(),
             fuse_ext: self.fuse_ext_fits && gamma.to_bits() == 1.0_f32.to_bits(),
             adaptive,
-            fast_flags: (fast_blend & 3) | (u8::from(fast_occ) << 2),
+            fast_flags: u8::from(fast_blend) | (u8::from(fast_occ) << 1),
             dirty: Cell::new(false),
             weight: Cell::new(0.0),
             taken: Cell::new(false),
@@ -526,7 +526,7 @@ impl GpuContext {
                 }
             }
             Some(false) => {
-                let flush_slots = job.fast_blend() == 0
+                let flush_slots = !job.fast_blend()
                     || job
                         .pending
                         .borrow()
@@ -575,7 +575,7 @@ impl GpuContext {
         } else {
             -stride_val
         };
-        let needs_ext = first.params[0].algorithm == 23 && job.adaptive && job.fast_blend() == 0;
+        let needs_ext = first.params[0].algorithm == 23 && job.adaptive && !job.fast_blend();
         let mut waits: Vec<ClEvent> = Vec::new();
         let mut args = Vec::with_capacity(MAX_SLOTS);
         for slot in 0..MAX_SLOTS {
@@ -808,7 +808,7 @@ impl GpuContext {
                 | BLEND_VARIANT
                 | self.mask_variant(still)
                 | if layer.is_some() { LAYER_VARIANT } else { 0 }
-                | if job.adaptive || fast_blend > 0 {
+                | if job.adaptive || fast_blend {
                     ADAPTIVE_VARIANT
                 } else {
                     0
@@ -816,11 +816,11 @@ impl GpuContext {
                 | if job.fast_occ() { FAST_OCC_VARIANT } else { 0 }
                 | (u32::from(fast_blend) << FAST_BLEND_SHIFT);
             let algo = params[0].algorithm;
-            let adaptive_fuse = (job.adaptive || fast_blend > 0)
+            let adaptive_fuse = (job.adaptive || fast_blend)
                 && match algo {
                     21 | 22 => job.fuse,
                     23 => {
-                        if fast_blend > 0 {
+                        if fast_blend {
                             job.fuse
                         } else {
                             job.fuse_ext
@@ -855,7 +855,7 @@ impl GpuContext {
             let flush_before = if fused {
                 !compatible
             } else {
-                job.fast_blend() == 0
+                !job.fast_blend()
                     || job
                         .pending
                         .borrow()
@@ -882,7 +882,7 @@ impl GpuContext {
             } else {
                 self.variant_kernel(&mut unit.variant_kernels, variant)
             };
-            let upload_algo = if job.fast_blend() > 0 && still.is_none() {
+            let upload_algo = if job.fast_blend() && still.is_none() {
                 params[0].algorithm.min(21)
             } else {
                 params[0].algorithm

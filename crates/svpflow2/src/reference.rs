@@ -200,25 +200,6 @@ impl FilterState {
         (self.nvof.is_none() && last >= 0 && even).then_some((last, limit, proof))
     }
 
-    fn layer_step(&self) -> i32 {
-        if self.options.fast() < 2 {
-            return 1;
-        }
-        let info = &self.video_info;
-        let fps = if info.fps_den > 0 {
-            info.fps_num as f64 / info.fps_den as f64
-        } else {
-            0.0
-        };
-        if fps >= 330.0 {
-            3
-        } else if fps >= 110.0 {
-            2
-        } else {
-            1
-        }
-    }
-
     fn layer_wanted(&self, wanted: &mut Vec<(vs::Raw, i32)>, n: i32, held: &mut Held) {
         let Some((last, ..)) = self.layer_plan() else {
             return;
@@ -227,11 +208,10 @@ impl FilterState {
         let gpu_active =
             self.render_mode == 2 && self.gpu.as_ref().is_some_and(|gpu| !gpu.cpu_render());
         let mut missing = if gpu_active {
-            let step = self.layer_step();
-            let chunk = (n / layer::CHUNK) / step * step;
+            let chunk = n / layer::CHUNK;
             self.gpu
                 .as_ref()
-                .map(|gpu| gpu.layer_hold(chunk, chunks, step, &mut held.gpu))
+                .map(|gpu| gpu.layer_hold(chunk, chunks, &mut held.gpu))
                 .unwrap_or_default()
         } else if crate::video_format::is_cpu_source(&self.video_info)
             && let Ok(layers) = self.layers.lock()
@@ -406,8 +386,7 @@ impl FilterState {
             let none = |_| None::<std::sync::Arc<VectorField>>;
             engine::motions(field, true, true, true, false, (false, false), none, k)
         };
-        let fast_peel = self.options.fast() >= 2;
-        let mut kernel = engine::gpu_params(
+        let kernel = engine::gpu_params(
             params,
             vector_data,
             (width, height),
@@ -417,11 +396,6 @@ impl FilterState {
             false,
             false,
         );
-        if fast_peel {
-            for plane in &mut kernel {
-                plane.cubic = 0;
-            }
-        }
         let cap = self.field_cap(shape);
         let get = |node, k| fetch.get(node, k);
         let chunks = self.chunks(api, &get, vector_data, last, &held.asked);
@@ -435,18 +409,10 @@ impl FilterState {
             });
             Some(motion(k, field.as_ref()?))
         };
-        let pairs = |chunk: i64| chunks.uploaded(gpu, chunk, true, fast_peel, &motions);
-        let proof = if fast_peel {
-            (proof * 0.5).max(2.0)
-        } else {
-            proof
-        };
-        let step = self.layer_step();
-        let chunk = (n / layer::CHUNK) / step * step;
+        let pairs = |chunk: i64| chunks.uploaded(gpu, chunk, true, &motions);
         gpu.layer_fit(
-            i64::from(chunk),
+            i64::from(n / layer::CHUNK),
             i64::from(last / layer::CHUNK),
-            i64::from(step),
             &kernel,
             cells,
             limit,

@@ -20,6 +20,10 @@ pub enum Value {
 }
 
 impl Value {
+    pub fn fast(&self) -> bool {
+        self.int_at(&["fast"]).unwrap_or(0) > 0
+    }
+
     pub fn bool_at(&self, path: &[&str]) -> Option<bool> {
         match self.at(path) {
             Some(Self::Number(value)) => Some(*value != 0.0),

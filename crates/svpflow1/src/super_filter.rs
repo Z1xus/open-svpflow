@@ -120,7 +120,7 @@ unsafe fn create_super_inner(
     0
 }
 
-pub(crate) unsafe fn read_opt(
+unsafe fn read_opt(
     input: vs::ConstRaw,
     vsapi: vs::ConstRaw,
 ) -> Result<Option<params::Value>, String> {
@@ -254,8 +254,7 @@ unsafe extern "system" fn get_frame_super(
     }
 
     let _busy = svpflow_core::threads::enter_busy();
-    let planes = if state.opts.luma_only() { 1 } else { 3 };
-    for plane in 0..planes {
+    for plane in 0..3 {
         let stride = unsafe { get_stride(out.cast_const(), plane) } as usize;
         let ptr = unsafe { get_write(out, plane) };
         let (x_div, y_div) = if plane == 0 {
@@ -289,7 +288,7 @@ unsafe extern "system" fn get_frame_super(
     let src_w = state.opts.width as usize;
     let src_h = state.opts.height as usize;
 
-    for plane in 0..planes {
+    for plane in 0..3 {
         let (x_div, y_div) = if plane == 0 {
             (1, 1)
         } else {

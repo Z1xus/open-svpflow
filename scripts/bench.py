@@ -56,7 +56,7 @@ def decode(core, vs, path, count):
 
 
 def with_fast(options, level):
-    if not level:
+    if not level or level == "0":
         return options
     return f"{options[:-1]},fast:{level}}}"
 
@@ -123,20 +123,21 @@ def main():
         "--fast",
         type=int,
         nargs="*",
-        default=[],
-        help="fast levels to run on the last plugin directory",
+        help="compare fast:true in the last plugin directory or pass levels for older builds",
     )
-    parser.add_argument("--fast-level", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--fast-level", default="0", help=argparse.SUPPRESS)
     parser.add_argument("--run", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.run:
         return measure(args)
+    if args.fast == []:
+        args.fast = ["true"]
     passed = [
         f"--{name}={getattr(args, name)}"
         for name in ("fps", "frames", "loops", "seconds", "warmup", "prefetch")
     ]
     targets = [(plugins, 0) for plugins in args.plugins] + [
-        (args.plugins[-1], level) for level in args.fast
+        (args.plugins[-1], level) for level in (args.fast or [])
     ]
     best = {}
     for _ in range(args.rounds):
