@@ -98,7 +98,6 @@ pub struct GpuContext {
     linear: bool,
 
     units: Vec<std::sync::Mutex<Unit>>,
-    next_unit: std::sync::atomic::AtomicUsize,
     cache_resources: Vec<std::sync::Mutex<CacheResources>>,
     next_upload: std::sync::atomic::AtomicUsize,
 
@@ -664,7 +663,6 @@ impl GpuContext {
                 linear,
                 device_name,
                 units,
-                next_unit: std::sync::atomic::AtomicUsize::new(0),
                 cache_resources,
                 next_upload: std::sync::atomic::AtomicUsize::new(0),
                 super_cache: std::sync::Mutex::new(Vec::new()),
@@ -719,19 +717,10 @@ impl GpuContext {
         &self.device_name
     }
 
-    fn acquire(&self) -> std::sync::MutexGuard<'_, Unit> {
+    fn acquire(&self, motion_key: i64) -> std::sync::MutexGuard<'_, Unit> {
         let n = self.blend_slots.total().min(self.units.len());
-        let start = self
-            .next_unit
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % n;
-        for i in 0..n {
-            let idx = (start + i) % n;
-            if let Ok(g) = self.units[idx].try_lock() {
-                return g;
-            }
-        }
-        self.units[start]
+        let pair = usize::try_from(motion_key >> 8).unwrap_or_default();
+        self.units[pair % n]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1935,7 +1924,7 @@ impl GpuContext {
     ) -> Option<()> {
         let layer = layer.filter(|l| !l.is_empty());
         let _readback = self.readbacks.take()?;
-        let mut unit = self.acquire();
+        let mut unit = self.acquire(motion_key);
         let use_quad = fast.1 && self.depth == 8 && still.is_none() && layer.is_none();
         let fast_bits = if fast.0 >= 1 { 1 << 19 } else { 0 }
             | if use_quad { 1 << 20 } else { 0 };
