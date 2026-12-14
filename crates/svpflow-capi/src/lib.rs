@@ -512,23 +512,43 @@ pub unsafe extern "C" fn osvp_clip_set_end(clip: *const Clip, last: i32) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osvp_get_frame(clip: *const Clip, n: i32) -> *const Frame {
+    unsafe { osvp_get_frame_step(clip, n, 1) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osvp_get_frame_step(clip: *const Clip, n: i32, step: i32) -> *const Frame {
     let clip = unsafe { &*clip };
     let last = clip.end.load(Ordering::Relaxed);
     {
         let mut ahead = clip.ahead.lock().unwrap_or_else(PoisonError::into_inner);
-        let (next, pending) = &mut *ahead;
-        let limit = n + clip.node.window() - 1;
-        if !(n + 1..=limit + 1).contains(next) {
-            *next = n + 1;
+        let (stride, pending) = &mut *ahead;
+        if *stride != step {
             pending.clear();
+            *stride = step;
         }
         while pending.front().is_some_and(|(frame, _)| *frame < n) {
             pending.pop_front();
         }
-        let end = limit.min(*next + 1).min(last);
-        while *next <= end && !host::busy() {
-            pending.push_back((*next, clip.node.prepare(*next)));
-            *next += 1;
+        if pending.front().is_some_and(|(frame, _)| *frame != n) {
+            pending.clear();
+        }
+        if step > 0 {
+            let window = if step == 1 {
+                usize::try_from(clip.node.window()).unwrap_or(4)
+            } else {
+                4
+            };
+            let mut next = pending.back().map_or(n, |&(frame, _)| frame);
+            for _ in 0..2 {
+                let Some(frame) = next.checked_add(step) else {
+                    break;
+                };
+                if frame > last || pending.len() >= window || host::busy() {
+                    break;
+                }
+                pending.push_back((frame, clip.node.prepare(frame)));
+                next = frame;
+            }
         }
     }
     match clip.node.get(n) {
