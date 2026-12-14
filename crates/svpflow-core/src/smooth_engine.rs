@@ -849,14 +849,14 @@ impl Engine {
             .unwrap_or_else(|| Arc::new(VectorField::new(self.shape)));
         let neither = !use_fwd && !use_bwd;
         let time = render_time(phase, use_fwd, use_bwd);
-        let masks = masks(&field, &params, time, neither, true);
-        let extended = neighbors_ok && params.algo == 23 && !neither;
+        let selected = select(params.algo, use_fwd, use_bwd, neighbors_ok, force13);
+        let masks = masks(&field, &params, time, neither, selected >= 21);
         let motions = motions(
             &field,
             gpu,
             use_fwd,
             use_bwd,
-            extended,
+            selected == 23,
             self.zero,
             |k| self.field(k, &vectors),
             n,
@@ -865,7 +865,7 @@ impl Engine {
             n,
             time,
             neither,
-            selected: select(params.algo, use_fwd, use_bwd, extended, force13),
+            selected,
             motions,
             masks,
         })

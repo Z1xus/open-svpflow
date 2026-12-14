@@ -1103,7 +1103,8 @@ impl FilterState {
         let height = shape.packed_height();
         let time = engine::render_time(phase, use_fwd, use_bwd);
         let neither = !use_fwd && !use_bwd;
-        let algo = params.algo;
+        let neighbors = neighbors_ok && params.algo == 23 && !neither;
+        let selected = engine::select(params.algo, use_fwd, use_bwd, neighbors, force13);
         let adaptive_blend = blend.is_some_and(crate::gpu::BlendJob::is_adaptive);
         let gpu_cover = !cpu
             && !adaptive_blend
@@ -1112,15 +1113,20 @@ impl FilterState {
                 .gpu
                 .as_ref()
                 .is_some_and(|gpu| blend.is_none() || gpu.supports_blend_cover())
-            && algo > 20
-            && !neither
+            && selected >= 21
             && params.sad.is_none();
         let engine::Masks {
             cover_bwd,
             cover_fwd,
             sad: sad_masks,
-        } = engine::masks(field, params, time, neither, !gpu_cover && !adaptive_blend);
-        let want_extended = neighbors_ok && algo == 23 && !neither;
+        } = engine::masks(
+            field,
+            params,
+            time,
+            neither,
+            selected >= 21 && !gpu_cover && !adaptive_blend,
+        );
+        let want_extended = selected == 23;
         let (zerox, zeroy) = (self.options.debug_zerox(), self.options.debug_zeroy());
         let motion_key = engine::motion_key(n, use_fwd, use_bwd, want_extended, (zerox, zeroy));
         let compute = || {
@@ -1145,8 +1151,7 @@ impl FilterState {
         } else {
             compute()
         };
-        let extended = want_extended;
-        let overlay = (extended && self.options.debug_qmap())
+        let overlay = (neighbors && self.options.debug_qmap())
             .then(|| {
                 let load = |k| self.cached_field(fetch, api, (k, n), shape);
                 load(n + 1).or_else(|| load(n - 1))
@@ -1155,7 +1160,6 @@ impl FilterState {
         let field = overlay.as_deref().unwrap_or(field);
         let [fwd_x, fwd_y, bwd_x, bwd_y, next_x, next_y, prev_x, prev_y] =
             motions.each_ref().map(Vec::as_slice);
-        let selected = engine::select(algo, use_fwd, use_bwd, extended, force13);
         let interp = !neither && !params.block;
         let sad = engine::merged_sad(selected, sad_masks.as_ref());
         let kind = engine::kind(selected, sad.is_some());
