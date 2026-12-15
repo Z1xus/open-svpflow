@@ -9,26 +9,27 @@ pub fn limits(limit: Option<f64>, edge: Option<f64>, tolerance: Option<f64>) -> 
 }
 
 #[must_use]
-pub fn mask(
-    first: &[u8],
-    second: &[u8],
+pub fn mask<T: crate::smooth::Sample + Into<f32>>(
+    first: &[T],
+    second: &[T],
     pitch: usize,
     width: usize,
     height: usize,
     [limit, edge, tolerance]: [f32; 3],
 ) -> Vec<u8> {
-    let detail = |plane: &[u8], x: usize, y: usize| {
+    let at = |v: T| -> f32 { v.into() };
+    let detail = |plane: &[T], x: usize, y: usize| {
         let (right, below) = ((x + 1).min(width - 1), (y + 1).min(height - 1));
-        let sum = u16::from(plane[y * pitch + x])
-            + u16::from(plane[y * pitch + right])
-            + u16::from(plane[below * pitch + x])
-            + u16::from(plane[below * pitch + right]);
-        (f32::from(plane[y * pitch + x]) - f32::from(sum) / 4.0) / 255.0
+        let sum = at(plane[y * pitch + x])
+            + at(plane[y * pitch + right])
+            + at(plane[below * pitch + x])
+            + at(plane[below * pitch + right]);
+        (at(plane[y * pitch + x]) - sum / 4.0) / 255.0
     };
     let mut same = vec![false; width * height];
     for (y, row) in same.chunks_exact_mut(width).enumerate() {
         for (x, same) in row.iter_mut().enumerate() {
-            let change = f32::from(first[y * pitch + x].abs_diff(second[y * pitch + x])) / 255.0;
+            let change = (at(first[y * pitch + x]) - at(second[y * pitch + x])).abs() / 255.0;
             let (a, b) = (detail(first, x, y), detail(second, x, y));
             let strength = a.abs().max(b.abs());
             *same = change <= limit || (strength > edge && (a - b).abs() <= tolerance * strength);
@@ -56,11 +57,11 @@ pub fn mask(
     clippy::cast_sign_loss,
     clippy::too_many_arguments
 )]
-pub fn apply(
-    output: &mut [u8],
+pub fn apply<T: crate::smooth::Sample + Into<f32>>(
+    output: &mut [T],
     output_pitch: usize,
-    first: &[u8],
-    second: &[u8],
+    first: &[T],
+    second: &[T],
     pitch: usize,
     width: usize,
     height: usize,
@@ -78,18 +79,18 @@ pub fn apply(
                 .sum();
             if kept * 10 > cells * 4 {
                 let at = y * pitch + x;
-                let (a, b) = (f32::from(first[at]), f32::from(second[at]));
-                output[y * output_pitch + x] = (a + (b - a) * time).round() as u8;
+                let (a, b): (f32, f32) = (first[at].into(), second[at].into());
+                output[y * output_pitch + x] = T::new((a + (b - a) * time).round() as i32);
             }
         }
     }
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
-pub fn hold(
-    output: &mut [u8],
+pub fn hold<T: crate::smooth::Sample>(
+    output: &mut [T],
     output_pitch: usize,
-    held: &[u8],
+    held: &[T],
     pitch: usize,
     width: usize,
     height: usize,
@@ -109,8 +110,11 @@ pub fn hold(
                 .sum();
             if weight < full {
                 let at = y * output_pitch + x;
-                let (kept, made) = (u32::from(held[y * pitch + x]), u32::from(output[at]));
-                output[at] = ((kept * (full - weight) + made * weight + full / 2) / full) as u8;
+                let (kept, made): (u32, u32) = (held[y * pitch + x].into(), output[at].into());
+                output[at] = T::new(
+                    i32::try_from((kept * (full - weight) + made * weight + full / 2) / full)
+                        .unwrap_or(i32::MAX),
+                );
             }
         }
     }

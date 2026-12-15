@@ -82,6 +82,7 @@ pub(crate) unsafe fn planes(
     api: &frame::PlaneApi,
     frame: vs::ConstRaw,
     (height, chroma): (usize, usize),
+    depth: i32,
 ) -> Option<[layer::Plane<'static>; 3]> {
     if frame.is_null() {
         return None;
@@ -89,7 +90,11 @@ pub(crate) unsafe fn planes(
     let plane = |index: i32, rows: usize| {
         let (data, pitch, len) = unsafe { api.read_plane(frame, index, rows) }?;
         let data = unsafe { std::slice::from_raw_parts(data, len) };
-        Some(layer::Plane { data, pitch })
+        Some(layer::Plane {
+            data,
+            pitch,
+            shift: (depth - 8).max(0) as u32,
+        })
     };
     Some([plane(0, height)?, plane(1, chroma)?, plane(2, chroma)?])
 }
@@ -230,7 +235,7 @@ impl Chunks<'_> {
             let planes: Vec<_> = sources
                 .iter()
                 .map(|&frame| unsafe {
-                    planes(self.api, frame, (self.size.1, self.size.1 / self.ratio))
+                    planes(self.api, frame, (self.size.1, self.size.1 / self.ratio), 8)
                 })
                 .collect::<Option<_>>()?;
             let motions: Vec<_> = vectors
@@ -519,7 +524,7 @@ pub(crate) unsafe extern "system" fn create_peel(
     let Some((nodes, [info, fit])) = (unsafe { clips(input, vsapi, [c"clip", c"layer"]) }) else {
         return 0;
     };
-    let fits = video_format::is_cpu_source(&info)
+    let fits = video_format::is_yuv_source(&info)
         && (fit.width, fit.height) == (info.width, info.height * 2);
     if !fits {
         unsafe { vs::free_nodes(nodes, vsapi) };
@@ -532,8 +537,8 @@ pub(crate) unsafe extern "system" fn create_peel(
         ratio: ratio(&info),
         _live: svpflow_host::Live::new(crate::abi::osvp_plugin_stop),
     });
-    let state =
-        state.ok_or(c"SVPeel: the clip must be YUV420P8 or YUV444P8 with its layer from SVLayer");
+    let state = state
+        .ok_or(c"SVPeel: the clip must be planar YUV 4:2:0 or 4:4:4 with its layer from SVLayer");
     unsafe { create(state, c"SVPeel", input, output, core, vsapi) };
     0
 }
@@ -550,7 +555,7 @@ pub(crate) unsafe extern "system" fn create_unpeel(
         return 0;
     };
     let step = (source.fps_num * info.fps_den, source.fps_den * info.fps_num);
-    let fits = video_format::is_cpu_source(&info)
+    let fits = video_format::is_yuv_source(&info)
         && info.format == source.format
         && (info.width, info.height) == (source.width, source.height)
         && (fit.width, fit.height) == (info.width, info.height * 2)
@@ -571,7 +576,7 @@ pub(crate) unsafe extern "system" fn create_unpeel(
         _live: svpflow_host::Live::new(crate::abi::osvp_plugin_stop),
     });
     let state = state.ok_or(
-        c"SVUnpeel: both clips must be YUV420P8 or YUV444P8 of one size with frame rates and the layer of the source",
+        c"SVUnpeel: both clips must be planar YUV 4:2:0 or 4:4:4 of one size with frame rates and the layer of the source",
     );
     unsafe { create(state, c"SVUnpeel", input, output, core, vsapi) };
     0
@@ -926,7 +931,12 @@ unsafe extern "system" fn get_frame(
                 let frames = wanted.map(|(node, k)| get_node(get, node, k, frame_ctx));
                 let made = (|| {
                     let raw = unsafe {
-                        planes(&api, frames[0], (state.size.1, state.size.1 / state.ratio))
+                        planes(
+                            &api,
+                            frames[0],
+                            (state.size.1, state.size.1 / state.ratio),
+                            video_format::source_depth(&state.info),
+                        )
                     }?;
                     let fit = unsafe { fit(&api, frames[1], state.size, state.ratio) }?;
                     if fit.empty() {
@@ -982,10 +992,20 @@ unsafe extern "system" fn get_frame(
                     }
                     let sources = layer::Frames {
                         first: unsafe {
-                            planes(&api, frames[1], (state.size.1, state.size.1 / state.ratio))
+                            planes(
+                                &api,
+                                frames[1],
+                                (state.size.1, state.size.1 / state.ratio),
+                                video_format::source_depth(&state.info),
+                            )
                         }?,
                         second: unsafe {
-                            planes(&api, frames[2], (state.size.1, state.size.1 / state.ratio))
+                            planes(
+                                &api,
+                                frames[2],
+                                (state.size.1, state.size.1 / state.ratio),
+                                video_format::source_depth(&state.info),
+                            )
                         }?,
                         time,
                     };

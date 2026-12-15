@@ -158,7 +158,7 @@ pub(crate) unsafe fn build_state(
     if let Some(id) = data.options.mask_image() {
         let (width, height) = (data.video_info.width, data.video_info.height);
         let mask = crate::image::get(id, width, height)
-            .filter(|_| video_format::is_cpu_source(&data.video_info) && data.reference_enabled());
+            .filter(|_| video_format::is_yuv_source(&data.video_info) && data.reference_enabled());
         let uploaded = match (&mask, data.gpu.as_mut()) {
             (Some(mask), Some(gpus)) => gpus
                 .cards

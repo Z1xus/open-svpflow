@@ -437,7 +437,7 @@ impl GpuContext {
         fast_occ: bool,
         fast_blend: bool,
     ) -> Option<BlendJob> {
-        if self.depth > 8 || self.cl.CreateImage.is_none() {
+        if self.cl.CreateImage.is_none() {
             return None;
         }
         let rows = height + chroma_height;
@@ -445,7 +445,8 @@ impl GpuContext {
         // keep large blend jobs under a fixed vram budget while staying double-buffered
         self.blending
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let per_job = len.saturating_mul(size_of::<f32>() + 1).max(1);
+        let sample = if self.depth > 8 { 2 } else { 1 };
+        let per_job = len.saturating_mul(size_of::<f32>() + sample).max(1);
         self.blend_slots
             .cap((BLEND_VRAM_BUDGET / per_job).max(2).min(self.units.len()));
         let slot = self.blend_slots.take()?;
@@ -457,7 +458,7 @@ impl GpuContext {
         let fresh = reused.is_none();
         let created = || {
             let sums = unsafe { self.create_buffer(len * size_of::<f32>()) }?;
-            let Some(bytes) = (unsafe { self.create_buffer(len) }) else {
+            let Some(bytes) = (unsafe { self.create_buffer(len * sample) }) else {
                 unsafe { (self.cl.ReleaseMemObject)(sums) };
                 return None;
             };
@@ -787,7 +788,7 @@ impl GpuContext {
         });
         if !joins {
             let fast_blend = job.fast_blend();
-            let variant = Self::variant(&params[0], false)
+            let variant = Self::variant(&params[0], self.depth > 8)
                 | BLEND_VARIANT
                 | self.mask_variant(still)
                 | if layer.is_some() { LAYER_VARIANT } else { 0 }
@@ -1197,13 +1198,14 @@ impl GpuContext {
         divisor: f32,
         planes: [OutputPlane<'_>; 3],
     ) -> Option<()> {
+        let sample = if self.depth > 8 { 2 } else { 1 };
         let fits = planes[0].width <= job.width
             && planes[0].height + planes[1].height == job.rows
             && planes[1].width + planes[2].width <= job.width
             && planes.iter().all(|plane| {
-                plane.width <= plane.stride
+                plane.width * sample <= plane.stride
                     && plane.height > 0
-                    && plane.data.len() >= plane.stride * (plane.height - 1) + plane.width
+                    && plane.data.len() >= plane.stride * (plane.height - 1) + plane.width * sample
             });
         let mut tail = None;
         if !fits || self.retire(&job).is_none() {
@@ -1272,9 +1274,9 @@ impl GpuContext {
                     let origin = match index {
                         0 => [0, 0, 0],
                         1 => [0, luma_rows, 0],
-                        _ => [chroma_width, luma_rows, 0],
+                        _ => [chroma_width * sample, luma_rows, 0],
                     };
-                    let region = [plane.width, plane.height, 1];
+                    let region = [plane.width * sample, plane.height, 1];
                     if self.note((self.cl.EnqueueReadBufferRect)(
                         queue,
                         job.buffers.bytes,
@@ -1282,7 +1284,7 @@ impl GpuContext {
                         origin.as_ptr(),
                         [0; 3].as_ptr(),
                         region.as_ptr(),
-                        job.width,
+                        job.width * sample,
                         0,
                         plane.stride,
                         0,

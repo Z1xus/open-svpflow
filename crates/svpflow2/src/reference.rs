@@ -117,10 +117,30 @@ impl FilterState {
             let (data, pitch, len) = unsafe { api.read_plane(held, plane, height) }?;
             let source = unsafe { slice::from_raw_parts(data, len) };
             let (data, stride, len) = unsafe { api.write_plane(output, plane, height + 2 * py) }?;
-            let start = py * stride + px;
+            let deep = crate::video_format::needs_8bit_vec_src(&self.video_info);
+            let start = py * stride + if deep { 2 * px } else { px };
             let target =
                 unsafe { slice::from_raw_parts_mut(data.add(start), len.checked_sub(start)?) };
             let mask_width = mask.width as usize;
+            if deep {
+                let ([], target, []) = (unsafe { target.align_to_mut::<u16>() }) else {
+                    return None;
+                };
+                let ([], source, []) = (unsafe { source.align_to::<u16>() }) else {
+                    return None;
+                };
+                svpflow_core::still::hold(
+                    target,
+                    stride / 2,
+                    source,
+                    pitch / 2,
+                    width,
+                    height,
+                    &mask.pixels,
+                    mask_width,
+                );
+                continue;
+            }
             svpflow_core::still::hold(
                 target,
                 stride,
@@ -327,7 +347,33 @@ impl FilterState {
                     .flatten()?;
                 Some((unsafe { slice::from_raw_parts(ptr, len) }, stride))
             };
-            let ((first, stride), (second, _)) = (plane(frames[0])?, plane(frames[1])?);
+            let ((first, stride), (second, pitch)) = (plane(frames[0])?, plane(frames[1])?);
+            let depth = crate::video_format::source_depth(&self.video_info);
+            if depth > 8 {
+                let mut total = 0u64;
+                let count = width.div_ceil(4) * height.div_ceil(4);
+                let limit = threshold * count as f64 * f64::from(1 << (depth - 8));
+                for y in (0..height).step_by(4) {
+                    let a = first
+                        .get(y * stride..)?
+                        .get(..width * 2)?
+                        .as_chunks::<2>()
+                        .0;
+                    let b = second
+                        .get(y * pitch..)?
+                        .get(..width * 2)?
+                        .as_chunks::<2>()
+                        .0;
+                    for x in (0..width).step_by(4) {
+                        total +=
+                            u64::from(u16::from_ne_bytes(a[x]).abs_diff(u16::from_ne_bytes(b[x])));
+                    }
+                    if total as f64 >= limit {
+                        return Some(false);
+                    }
+                }
+                return Some(true);
+            }
             let (total, count) = abs_diff_step4(first, second, stride, width, height)?;
             Some((total as f64) < threshold * count as f64)
         })();
@@ -361,8 +407,7 @@ impl FilterState {
     }
 
     fn dedup_limit(&self) -> Option<f64> {
-        let plain = self.nvof.is_none() && crate::video_format::source_depth(&self.video_info) <= 8;
-        self.options.dedup().filter(|_| plain)
+        self.options.dedup().filter(|_| self.nvof.is_none())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1297,8 +1342,8 @@ impl FilterState {
         if let Some(mut dst) = dst {
             let raw = unsafe {
                 (
-                    crate::peel::planes(api, source, (h, h / cy)),
-                    crate::peel::planes(api, next_source, (h, h / cy)),
+                    crate::peel::planes(api, source, (h, h / cy), 8),
+                    crate::peel::planes(api, next_source, (h, h / cy), 8),
                 )
             };
             let phase = if selected == 1 { 256 - time } else { time };

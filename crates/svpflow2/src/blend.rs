@@ -15,6 +15,7 @@ struct Plan {
     divisor: f32,
     gamma: f32,
     linear: Option<Box<[f32; 256]>>,
+    deep_curve: Option<Vec<f32>>,
     info: vs::VideoInfo,
     step: (i64, i64),
     frames: i32,
@@ -64,8 +65,8 @@ unsafe fn plan(
     vsapi: vs::ConstRaw,
 ) -> Result<Plan, &'static str> {
     let options = &inner.options;
-    let reason = if !video_format::is_cpu_source(&inner.video_info) {
-        Some("clip must be YUV 4:2:0 or 4:4:4 8-bit")
+    let reason = if !video_format::is_yuv_source(&inner.video_info) {
+        Some("clip must be planar YUV 4:2:0 or 4:4:4")
     } else if inner.gpu.is_none() && !inner.cpu_fits() {
         Some("GPU rendering is required for vectors with odd overlap")
     } else if options.padding(&vs::Source::source(&inner.video_info)) != (0, 0)
@@ -132,11 +133,19 @@ unsafe fn plan(
         .max(1);
     info.fps_num = fps.0;
     info.fps_den = fps.1;
+    let depth = video_format::source_depth(&info);
+    let curve = (gamma as f32).to_bits() != 1.0_f32.to_bits();
     Ok(Plan {
+        deep_curve: (depth > 8 && curve).then(|| {
+            let peak = u16::MAX >> (16 - depth);
+            (0..=peak)
+                .map(|i| (f32::from(i) / f32::from(peak)).powf(gamma as f32))
+                .collect()
+        }),
         weights: weights.into_iter().map(|weight| weight as f32).collect(),
         divisor: divisor as f32,
         gamma: gamma as f32,
-        linear: ((gamma as f32).to_bits() != 1.0_f32.to_bits()).then(|| {
+        linear: (depth <= 8 && curve).then(|| {
             Box::new(std::array::from_fn(|i| {
                 (f32::from(i as u8) / 255.0).powf(gamma as f32)
             }))
@@ -165,7 +174,8 @@ impl Plan {
 
 impl BlendState {
     fn window_entries(&self, n: i32) -> Vec<(i32, f32)> {
-        if !self.inner.options.fast_blend()
+        if video_format::source_depth(&self.plan.info) > 8
+            || !self.inner.options.fast_blend()
             || self.plan.weights.len() <= 5
             || self.inner.options.dedup().is_some()
             || self.inner.options.mask_still().is_some()
@@ -258,7 +268,8 @@ impl BlendState {
         let free_frame = unsafe { vs::table_fn::<vs::FreeFrame>(vsapi, vs::FREE_FRAME) };
         let sizes = self.sizes()?;
         let entries = self.window_entries(n);
-        if let Some(sources) = unsafe { self.inner.pure_sources(&entries, frame_ctx, vsapi) }
+        if video_format::source_depth(&self.plan.info) <= 8
+            && let Some(sources) = unsafe { self.inner.pure_sources(&entries, frame_ctx, vsapi) }
             && let Some(output) = unsafe {
                 self.blend_frames_cpu(
                     n, &sources, &api, get_frame, free_frame, frame_ctx, core, sizes, None,
@@ -277,14 +288,15 @@ impl BlendState {
             .source_frame(self.plan.window(n).next().map_or(0, |(f, _)| f));
         let span = usize::try_from(last_src.saturating_sub(first_src).max(0) + 2).unwrap_or(2);
         gpu.keep_frames(span.saturating_mul(4).min(32));
+        let byte = video_format::source_depth(&self.plan.info) <= 8;
         let job = gpu.blend_begin(
             width.max(chroma.0 * 2),
             height,
             chroma.1,
             self.plan.gamma,
-            self.inner.options.adaptive_blend(),
+            byte && self.inner.options.adaptive_blend(),
             self.inner.options.fast() >= 1,
-            self.inner.options.fast_blend(),
+            byte && self.inner.options.fast_blend(),
         )?;
         for (frame, weight) in entries {
             job.start(weight);
@@ -385,7 +397,11 @@ impl BlendState {
         let free_frame = unsafe { vs::table_fn::<vs::FreeFrame>(vsapi, vs::FREE_FRAME) };
         let sizes = self.sizes()?;
         let Plan { gamma, divisor, .. } = self.plan;
-        let entries = if self.inner.options.fast_blend() && self.plan.weights.len() > 5 {
+        let depth = video_format::source_depth(&self.plan.info);
+        let deep = depth > 8;
+        let entries = if deep {
+            self.plan.window(n).collect()
+        } else if self.inner.options.fast_blend() && self.plan.weights.len() > 5 {
             self.window_entries(n)
         } else if self.inner.options.adaptive_blend() && self.plan.weights.len() > 7 {
             let stride = if self.plan.weights.len() > 31 { 3 } else { 2 };
@@ -400,7 +416,8 @@ impl BlendState {
         } else {
             self.plan.window(n).collect()
         };
-        if let Some(sources) = unsafe { self.inner.pure_sources(&entries, frame_ctx, vsapi) }
+        if !deep
+            && let Some(sources) = unsafe { self.inner.pure_sources(&entries, frame_ctx, vsapi) }
             && let Some(output) = unsafe {
                 self.blend_frames_cpu(
                     n, &sources, &api, get_frame, free_frame, frame_ctx, core, sizes, None,
@@ -411,7 +428,7 @@ impl BlendState {
         }
         let bytes: usize = sizes.iter().map(|(width, height)| width * height).sum();
         let extra = entries.len().saturating_sub(5);
-        if extra <= 4 && bytes.saturating_mul(extra) <= 12 * 1024 * 1024 {
+        if !deep && extra <= 4 && bytes.saturating_mul(extra) <= 12 * 1024 * 1024 {
             return unsafe {
                 self.blend_frames_cpu(
                     n,
@@ -444,7 +461,25 @@ impl BlendState {
                         };
                         let data = unsafe { std::slice::from_raw_parts(data, len) };
                         for (row, sum) in data.chunks(stride).zip(sum.chunks_mut(width)) {
-                            if plane == 0
+                            if deep {
+                                let row = row
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .copied()
+                                    .map(u16::from_ne_bytes);
+                                if plane == 0
+                                    && let Some(lut) = &self.plan.deep_curve
+                                {
+                                    for (sum, value) in sum.iter_mut().zip(row) {
+                                        *sum += weight * lut[usize::from(value).min(lut.len() - 1)];
+                                    }
+                                } else {
+                                    for (sum, value) in sum.iter_mut().zip(row) {
+                                        *sum += weight * f32::from(value);
+                                    }
+                                }
+                            } else if plane == 0
                                 && let Some(lut) = &self.plan.linear
                             {
                                 for (sum, &value) in sum.iter_mut().zip(row) {
@@ -472,6 +507,19 @@ impl BlendState {
             };
             let data = unsafe { std::slice::from_raw_parts_mut(data, len) };
             for (row, sum) in data.chunks_mut(stride).zip(sum.chunks(width)) {
+                if deep {
+                    let peak = f32::from(u16::MAX >> (16 - depth));
+                    for (pixel, &sum) in row.as_chunks_mut::<2>().0.iter_mut().zip(sum) {
+                        let value = sum / divisor;
+                        let value = if plane == 0 && self.plan.deep_curve.is_some() {
+                            peak * value.max(0.0).powf(1.0 / gamma)
+                        } else {
+                            value
+                        };
+                        *pixel = (value.round_ties_even().clamp(0.0, peak) as u16).to_ne_bytes();
+                    }
+                    continue;
+                }
                 for (pixel, &sum) in row.iter_mut().zip(sum) {
                     let value = sum / divisor;
                     let value = if plane == 0 && self.plan.linear.is_some() {
@@ -734,7 +782,8 @@ unsafe extern "system" fn get_frame(
             if let Some(gpu) = gpu {
                 gpu.retry();
             }
-            let fits = state.inner.cpu_fits();
+            let deep = video_format::source_depth(&state.plan.info) > 8;
+            let fits = deep || state.inner.cpu_fits();
             let output = if fits && gpu.is_none_or(GpuContext::cpu_render) {
                 None
             } else {

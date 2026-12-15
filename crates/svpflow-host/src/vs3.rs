@@ -93,6 +93,7 @@ pub const PF_GRAY8: i32 = CM_GRAY + 10;
 pub const PF_YUV420P8: i32 = CM_YUV + 10;
 pub const PF_YUV444P8: i32 = CM_YUV + 12;
 pub const PF_YUV420P10: i32 = CM_YUV + 19;
+pub const PF_YUV444P10: i32 = CM_YUV + 21;
 pub const PF_YUV420P16: i32 = CM_YUV + 22;
 pub const PF_YUV444P16: i32 = CM_YUV + 24;
 

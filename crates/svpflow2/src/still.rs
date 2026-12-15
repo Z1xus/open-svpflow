@@ -46,7 +46,7 @@ pub(crate) unsafe extern "system" fn create_still(
         original.fps_num * info.fps_den,
         original.fps_den * info.fps_num,
     );
-    if !video_format::is_cpu_source(&info)
+    if !video_format::is_yuv_source(&info)
         || info.format != original.format
         || (info.width, info.height) != (original.width, original.height)
         || step.0 <= 0
@@ -57,7 +57,7 @@ pub(crate) unsafe extern "system" fn create_still(
             filter::set_error(
                 output,
                 vsapi,
-                c"SVStill: both clips must be YUV420P8 or YUV444P8 of one size with frame rates"
+                c"SVStill: both clips must be planar YUV 4:2:0 or 4:4:4 of one size with frame rates"
                     .as_ptr(),
             );
         }
@@ -119,7 +119,7 @@ impl StillState {
         ((at / step) as i32, (at % step) as f32 / step as f32)
     }
 
-    unsafe fn render(
+    unsafe fn render<T: svpflow_core::smooth::Sample + Into<f32>>(
         &self,
         n: i32,
         frame_ctx: vs::Raw,
@@ -131,6 +131,7 @@ impl StillState {
         let free_frame = unsafe { vs::table_fn::<vs::FreeFrame>(vsapi, vs::FREE_FRAME) };
         let width = usize::try_from(self.info.width).ok()?;
         let height = usize::try_from(self.info.height).ok()?;
+        let bytes = size_of::<T>();
         let (index, time) = self.position(n);
         let made = get_node(get_frame, self.clip, n, frame_ctx);
         if time == 0.0 || made.is_null() {
@@ -147,7 +148,10 @@ impl StillState {
                     return None;
                 }
                 let (data, pitch, len) = unsafe { api.read_plane(frame, plane, rows) }?;
-                Some((unsafe { std::slice::from_raw_parts(data, len) }, pitch))
+                Some((
+                    unsafe { std::slice::from_raw_parts(data.cast::<T>(), len / bytes) },
+                    pitch / bytes,
+                ))
             };
             if let Some(mask) = &self.image {
                 for index in 0..3 {
@@ -158,7 +162,9 @@ impl StillState {
                     };
                     let (held, pitch) = plane(first, index, height)?;
                     let (data, stride, len) = unsafe { api.write_plane(output, index, height) }?;
-                    let target = unsafe { std::slice::from_raw_parts_mut(data, len) };
+                    let target =
+                        unsafe { std::slice::from_raw_parts_mut(data.cast::<T>(), len / bytes) };
+                    let stride = stride / bytes;
                     let mask_width = mask.width as usize;
                     still::hold(
                         target,
@@ -182,13 +188,17 @@ impl StillState {
                     .map(|(_, mask)| Arc::clone(mask))
             });
             let mask = cached.unwrap_or_else(|| {
+                let scale =
+                    f32::from(u16::MAX >> (16 - video_format::source_depth(&self.info).max(8)))
+                        / 255.0;
+                let [limit, edge, tolerance] = self.limits;
                 let mask = Arc::new(still::mask(
                     luma_a,
                     luma_b,
                     pitch,
                     width,
                     height,
-                    self.limits,
+                    [limit * scale, edge * scale, tolerance],
                 ));
                 if let Ok(mut masks) = self.masks.lock() {
                     if masks.len() >= 8 {
@@ -207,7 +217,9 @@ impl StillState {
                 let (a, pitch) = plane(first, index, height)?;
                 let (b, _) = plane(second, index, height)?;
                 let (data, stride, len) = unsafe { api.write_plane(output, index, height) }?;
-                let target = unsafe { std::slice::from_raw_parts_mut(data, len) };
+                let target =
+                    unsafe { std::slice::from_raw_parts_mut(data.cast::<T>(), len / bytes) };
+                let stride = stride / bytes;
                 still::apply(
                     target,
                     stride,
@@ -280,9 +292,12 @@ unsafe extern "system" fn get_frame(
             }
             std::ptr::null()
         }
-        vs::AR_ALL_FRAMES_READY => {
-            unsafe { state.render(n, frame_ctx, core, vsapi) }.unwrap_or(std::ptr::null())
+        vs::AR_ALL_FRAMES_READY => if video_format::needs_8bit_vec_src(&state.info) {
+            unsafe { state.render::<u16>(n, frame_ctx, core, vsapi) }
+        } else {
+            unsafe { state.render::<u8>(n, frame_ctx, core, vsapi) }
         }
+        .unwrap_or(std::ptr::null()),
         _ => std::ptr::null(),
     }
 }

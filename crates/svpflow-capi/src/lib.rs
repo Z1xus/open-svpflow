@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use host::{Frame, Host, Map, Need, Node, Pending, Read, Release, Render, Value};
 use svpflow_host::vs3;
 
-const FORMATS: [i32; 5] = [
+const FORMATS: [i32; 6] = [
     vs3::PF_YUV420P8,
     vs3::PF_YUV444P8,
     vs3::PF_YUV420P10,
     vs3::PF_YUV420P16,
     vs3::PF_YUV444P16,
+    vs3::PF_YUV444P10,
 ];
 
 #[repr(C)]
@@ -211,6 +212,64 @@ pub unsafe extern "C" fn osvp_map_pass(
     unsafe { osvp_map(context, info, input, need, render, release, user) }
 }
 
+unsafe extern "C" fn same_index(_: *mut c_void, n: i32, index: *mut i32) -> i32 {
+    unsafe { *index = n };
+    1
+}
+
+unsafe extern "C" fn reduce_depth(
+    user: *mut c_void,
+    _: i32,
+    frames: *const *const Frame,
+    _: i32,
+    planes: *const *mut u8,
+    strides: *const isize,
+) -> i32 {
+    let source = unsafe { &**frames };
+    let info = unsafe { &*user.cast::<Node>() }.info();
+    let format = unsafe { &*info.format.cast::<vs3::Format>() };
+    for (index, plane) in (0..3).enumerate() {
+        let shift = if plane == 0 { 0 } else { format.sub_sampling_w };
+        let width = usize::try_from(info.width >> shift).unwrap_or_default();
+        let height = usize::try_from(info.height >> shift).unwrap_or_default();
+        let src = source.read(plane);
+        let pitch = source.stride(plane);
+        let dst = unsafe { *planes.add(index) };
+        let stride = unsafe { *strides.add(index) }.unsigned_abs();
+        let down = format.bits_per_sample - 8;
+        for y in 0..height {
+            let from = unsafe { std::slice::from_raw_parts(src.add(y * pitch), width * 2) };
+            let to = unsafe { std::slice::from_raw_parts_mut(dst.add(y * stride), width) };
+            for (d, &v) in to.iter_mut().zip(from.as_chunks::<2>().0) {
+                *d = u8::try_from(u16::from_ne_bytes(v) >> down).unwrap_or(u8::MAX);
+            }
+        }
+    }
+    0
+}
+
+fn motion_source(host: &Arc<Host>, source: &Arc<Node>) -> Arc<Node> {
+    let mut info = source.info();
+    let format = unsafe { &*info.format.cast::<vs3::Format>() };
+    if format.bits_per_sample <= 8 {
+        return Arc::clone(source);
+    }
+    let id = if format.sub_sampling_w == 0 {
+        vs3::PF_YUV444P8
+    } else {
+        vs3::PF_YUV420P8
+    };
+    info.format = vs3::intern(vs3::preset(id).unwrap()).cast();
+    host.map(
+        info,
+        Arc::clone(source),
+        same_index,
+        reduce_depth,
+        None,
+        Arc::as_ptr(source).cast_mut().cast(),
+    )
+}
+
 unsafe fn vectors(
     host: &Arc<Host>,
     source: &Arc<Node>,
@@ -231,18 +290,19 @@ unsafe fn vectors(
     let clip = |node: &Arc<Node>| Value::Node(Arc::clone(node));
     let super_text = unsafe { text(super_opt) };
     let analyse_text = unsafe { text(analyse_opt) };
+    let motion = motion_source(host, source);
     let analysed = if half {
         call(
             c"Halve",
             vec![
-                (c"clip", clip(source)),
+                (c"clip", clip(&motion)),
                 (c"opt", Value::Data(super_text.clone())),
             ],
         )?
         .node(c"clip")
         .ok_or_else(missing)?
     } else {
-        Arc::clone(source)
+        Arc::clone(&motion)
     };
     let options = Value::Data(super_text);
     let mut supers = call(
@@ -279,12 +339,15 @@ unsafe fn vectors(
             };
             supers = call(
                 c"Super",
-                vec![(c"clip", clip(source)), (c"opt", Value::Data(options))],
+                vec![(c"clip", clip(&motion)), (c"opt", Value::Data(options))],
             )?;
         }
     }
     let mut input = Map::default();
-    input.set(c"clip", clip(source));
+    input.set(c"clip", clip(if render { source } else { &motion }));
+    if render && !Arc::ptr_eq(&motion, source) {
+        input.set(c"src", clip(&motion));
+    }
     if render {
         input.set(c"super", clip(&supers.node(c"clip").ok_or_else(missing)?));
         input.set(
@@ -441,7 +504,10 @@ pub unsafe extern "C" fn osvp_layer(
     let input = found.and_then(|found| {
         let missing = || c"the plugin returned no clip".to_owned();
         let mut input = Map::default();
-        input.set(c"clip", Value::Node(Arc::clone(source)));
+        input.set(
+            c"clip",
+            Value::Node(found.node(c"clip").ok_or_else(missing)?),
+        );
         input.set(
             c"vectors",
             Value::Node(found.node(c"vectors").ok_or_else(missing)?),

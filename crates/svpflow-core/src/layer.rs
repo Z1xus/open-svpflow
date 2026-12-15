@@ -44,11 +44,31 @@ pub fn pairs(chunk: i32, last: i32) -> std::ops::RangeInclusive<i32> {
 pub struct Plane<'a> {
     pub data: &'a [u8],
     pub pitch: usize,
+    pub shift: u32,
 }
 
 impl Plane<'_> {
     fn at(&self, x: usize, y: usize) -> f32 {
-        f32::from(self.data[y * self.pitch + x])
+        Self::read(self.data, self.pitch, x, y, self.shift)
+    }
+
+    fn read(data: &[u8], pitch: usize, x: usize, y: usize, shift: u32) -> f32 {
+        if shift == 0 {
+            return f32::from(data[y * pitch + x]);
+        }
+        let at = y * pitch + 2 * x;
+        f32::from(u16::from_ne_bytes([data[at], data[at + 1]])) / (1 << shift) as f32
+    }
+
+    fn put(self, data: &mut [u8], pitch: usize, x: usize, y: usize, value: f32) {
+        if self.shift == 0 {
+            data[y * pitch + x] = pixel(value);
+            return;
+        }
+        let at = y * pitch + 2 * x;
+        let scale = (1 << self.shift) as f32;
+        let sample = (value * scale).round().clamp(0.0, 256.0 * scale - 1.0) as u16;
+        data[at..at + 2].copy_from_slice(&sample.to_ne_bytes());
     }
 
     #[inline(always)]
@@ -626,11 +646,17 @@ impl Layer<'_> {
         self.for_each_active(plane, |x, y| {
             let (a, b) = self.texel(plane, x, y);
             let value = raw.at(x, y);
-            output[y * pitch + x] = pixel(if a.abs() >= MIN {
-                (value - b) / a
-            } else {
-                self.fill(plane, raw, x as f32, y as f32).unwrap_or(value)
-            });
+            raw.put(
+                output,
+                pitch,
+                x,
+                y,
+                if a.abs() >= MIN {
+                    (value - b) / a
+                } else {
+                    self.fill(plane, raw, x as f32, y as f32).unwrap_or(value)
+                },
+            );
         });
     }
 
@@ -639,12 +665,17 @@ impl Layer<'_> {
             let (a, b) = self.texel(plane, x, y);
             let own = (frames.first[plane].at(x, y), frames.second[plane].at(x, y));
             if a.abs() < MIN || (own.0 - own.1).abs() <= SAME {
-                output[y * pitch + x] = pixel(mix(own.0, own.1, frames.time));
+                frames.first[plane].put(output, pitch, x, y, mix(own.0, own.1, frames.time));
                 return;
             }
             let under = |own: f32| ((own - b) / a).clamp(0.0, 255.0);
-            let scene = median(f32::from(output[y * pitch + x]), under(own.0), under(own.1));
-            output[y * pitch + x] = pixel(a * scene + b);
+            let raw = frames.first[plane];
+            let scene = median(
+                Plane::read(output, pitch, x, y, raw.shift),
+                under(own.0),
+                under(own.1),
+            );
+            raw.put(output, pitch, x, y, a * scene + b);
         });
     }
 

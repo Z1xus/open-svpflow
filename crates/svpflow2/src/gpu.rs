@@ -2373,7 +2373,7 @@ pub(crate) const KERNEL_SRC: &str = r"
     ((float2)(x, y) + 0.5f) * (float2)(p.x_ratio, p.y_ratio)).x
 #define STILL_AT(still, p, x, y) (MASK_AT(still, p, x, y) > 0.4f)
 #if DEPTH > 8
-#define REF_SCALE(p) ((p)->linear_luma ? 256.0f : (float)(1 << (24 - DEPTH)))
+#define REF_SCALE(p) ((p)->linear_luma ? 256.0f : 65535.0f / (float)(1 << (DEPTH - 8)))
 #else
 #define REF_SCALE(p) 255.0f
 #endif
@@ -2564,10 +2564,10 @@ inline float held_value(read_only image2d_t source, const Params *p) {
     float value = cell_sample(source, p);
 #if LINEAR_LUMA
     if (p->linear_luma) {
-        value = native_divide(value, 255.0f);
+        value = native_divide(value, (DEPTH > 8 ? 256.0f : 255.0f));
         if (value < 0.018f) value *= 4.5f;
         else value = 1.099f*native_powr(value, 0.45f)-0.099f;
-        value *= 255.0f;
+        value *= (DEPTH > 8 ? 256.0f : 255.0f);
     }
 #endif
     return value;
@@ -2972,7 +2972,18 @@ kernel void render_frame(
 #endif
 }
 
-#if BLEND && DEPTH == 8
+#define BLEND_PEAK ((float)((1 << DEPTH) - 1))
+#if DEPTH > 8
+typedef ushort blend_pixel;
+#define STORAGE_PEAK 65535.0f
+#define BLEND_CURVE(value) powr((value) / BLEND_PEAK, steps.gamma)
+#else
+typedef uchar blend_pixel;
+#define STORAGE_PEAK 255.0f
+#define BLEND_CURVE(value) curve[(int)(value)]
+#endif
+
+#if BLEND
 #define MAX_STEPS 16
 typedef struct {
     int count;
@@ -3098,16 +3109,16 @@ inline float blend_round(float result, const Params *p, int layered, int x, int 
 {
 #if LINEAR_LUMA
     if (p->linear_luma && !layered) {
-        result = native_divide(result, 255.0f);
+        result = native_divide(result, (DEPTH > 8 ? 256.0f : 255.0f));
         if (result < 0.018f) result *= 4.5f;
         else result = 1.099f*native_powr(result, 0.45f)-0.099f;
-        result *= 255.0f;
+        result *= (DEPTH > 8 ? 256.0f : 255.0f);
     }
 #endif
 #if DITHER
     result += native_divide((float)(bayer[x%8][y%8]-32), 65.0f);
 #endif
-    return clamp(round(result), 0.0f, 255.0f);
+    return clamp(round((float)(1 << (DEPTH - 8)) * result), 0.0f, BLEND_PEAK);
 }
 
 #if FUSE
@@ -3121,7 +3132,7 @@ inline float fuse_slot(
 {
     if (steps.source != 0.0f) {
 #pragma OPENCL FP_CONTRACT OFF
-        float value = round(255.0f *
+        float value = round(STORAGE_PEAK *
             read_imagef(source, nearest_sampler, (int2)(p.offset_x + x, p.offset_y + y)).x);
         float term = steps.source * value;
         total = term + total;
@@ -3331,6 +3342,7 @@ kernel void blend_frame(
 #endif
     )
 {
+#if DEPTH == 8
     local float curve[256];
     if (steps.gamma != 1.0f) {
         int lane = get_local_id(1)*get_local_size(0) + get_local_id(0);
@@ -3338,6 +3350,7 @@ kernel void blend_frame(
         for (int i = lane; i < 256; i += lanes) curve[i] = powr((float)i / 255.0f, steps.gamma);
         barrier(CLK_LOCAL_MEM_FENCE);
     }
+#endif
     int x = get_global_id(0), y = get_global_id(1);
     if (x >= p.width || y >= p.height) return;
 
@@ -3367,7 +3380,7 @@ kernel void blend_frame(
 #endif
 #if HOLD
     float weight = MASK_AT(still, p, x, y);
-    float held = held_value(source_f, &p);
+    float held = held_value(source_f, &p) * (float)(1 << (DEPTH - 8));
 #endif
 #if LAYER
     float2 at = (float2)(x, y), top = (float2)(p.width-1, p.height-1);
@@ -3389,7 +3402,7 @@ kernel void blend_frame(
 #if HOLD
             if (weight < 1.0f) value = round(mix(held, value, weight));
 #endif
-            if (steps.gamma != 1.0f) value = curve[(int)value];
+            if (steps.gamma != 1.0f) value = BLEND_CURVE(value);
             for (int step = 0; step < steps.count; step++) {
 #pragma OPENCL FP_CONTRACT OFF
                 float term = steps.weight[step] * value;
@@ -3405,7 +3418,7 @@ kernel void blend_frame(
 #if HOLD
             if (weight < 1.0f) value = round(mix(held, value, weight));
 #endif
-            if (steps.gamma != 1.0f) value = curve[(int)value];
+            if (steps.gamma != 1.0f) value = BLEND_CURVE(value);
             total += steps.weight[step] * value;
         }
         *sum = total;
@@ -3436,7 +3449,7 @@ kernel void blend_frame(
 #if HOLD
             if (weight < 1.0f) value = round(mix(held, value, weight));
 #endif
-            if (steps.gamma != 1.0f) value = curve[(int)value];
+            if (steps.gamma != 1.0f) value = BLEND_CURVE(value);
             for (int step = 0; step < steps.count; step++) {
 #pragma OPENCL FP_CONTRACT OFF
                 float term = steps.weight[step] * value;
@@ -3467,7 +3480,7 @@ kernel void blend_frame(
 #if HOLD
                 if (weight < 1.0f) value = round(mix(held, value, weight));
 #endif
-                if (steps.gamma != 1.0f) value = curve[(int)value];
+                if (steps.gamma != 1.0f) value = BLEND_CURVE(value);
                 for (int step = 0; step < steps.count; step++) {
 #pragma OPENCL FP_CONTRACT OFF
                     float term = steps.weight[step] * value;
@@ -3493,7 +3506,7 @@ kernel void blend_frame(
 #if HOLD
             if (weight < 1.0f) value = round(mix(held, value, weight));
 #endif
-            if (steps.gamma != 1.0f) value = curve[(int)value];
+            if (steps.gamma != 1.0f) value = BLEND_CURVE(value);
             for (int step = 0; step < steps.count; step++) {
 #pragma OPENCL FP_CONTRACT OFF
                 float term = steps.weight[step] * value;
@@ -3591,7 +3604,7 @@ kernel void blend_frame(
 #if HOLD
             if (weight < 1.0f) value = round(mix(held, value, weight));
 #endif
-            if (steps.gamma != 1.0f) value = curve[(int)value];
+            if (steps.gamma != 1.0f) value = BLEND_CURVE(value);
             total += wsum * value;
         }
         *sum = total;
@@ -3649,7 +3662,7 @@ kernel void blend_frame(
 #endif
             {
 #pragma OPENCL FP_CONTRACT OFF
-                if (steps.gamma != 1.0f) value = curve[(int)value];
+                if (steps.gamma != 1.0f) value = BLEND_CURVE(value);
                 float term = steps.weight[step] * value;
                 total = term + total;
             }
@@ -3710,7 +3723,7 @@ kernel void blend_frame(
 #if HOLD
         if (weight < 1.0f) value = round(mix(held, value, weight));
 #endif
-        if (steps.gamma != 1.0f) value = curve[(int)value];
+        if (steps.gamma != 1.0f) value = BLEND_CURVE(value);
         total += wsum * value;
     }
     *sum = total;
@@ -3752,7 +3765,7 @@ kernel void blend_frame(
 #endif
         {
 #pragma OPENCL FP_CONTRACT OFF
-            if (steps.gamma != 1.0f) value = curve[(int)value];
+            if (steps.gamma != 1.0f) value = BLEND_CURVE(value);
             float term = wsum * value;
             total = term + total;
         }
@@ -3788,7 +3801,7 @@ kernel void blend_frame(
 #endif
         {
 #pragma OPENCL FP_CONTRACT OFF
-            if (steps.gamma != 1.0f) value = curve[(int)value];
+            if (steps.gamma != 1.0f) value = BLEND_CURVE(value);
             float term = steps.weight[step] * value;
             total = term + total;
         }
@@ -3837,8 +3850,8 @@ kernel void blend_source(
     int overwrite = stride < 0;
     stride = abs(stride);
     int2 position = (int2)(get_global_id(0), get_global_id(1));
-    float value = round(255.0f * read_imagef(source, nearest_sampler, position).x);
-    if (gamma != 1.0f && position.y < luma) value = powr(value / 255.0f, gamma);
+    float value = round(STORAGE_PEAK * read_imagef(source, nearest_sampler, position).x);
+    if (gamma != 1.0f && position.y < luma) value = powr(value / BLEND_PEAK, gamma);
     float term = weight * value;
     global float *sum = sums + position.y*stride + position.x;
     *sum = term + (overwrite ? 0.0f : *sum);
@@ -3856,29 +3869,29 @@ kernel void blend_sources4(
     int curved = gamma != 1.0f && position.y < luma;
     global float *sum = sums + position.y * stride + position.x;
     float total = overwrite ? 0.0f : *sum;
-    float v0 = round(255.0f * read_imagef(s0, nearest_sampler, position).x);
-    if (curved) v0 = powr(v0 / 255.0f, gamma);
+    float v0 = round(STORAGE_PEAK * read_imagef(s0, nearest_sampler, position).x);
+    if (curved) v0 = powr(v0 / BLEND_PEAK, gamma);
     total = (w.x * v0) + total;
     if (count > 1) {
-        float v1 = round(255.0f * read_imagef(s1, nearest_sampler, position).x);
-        if (curved) v1 = powr(v1 / 255.0f, gamma);
+        float v1 = round(STORAGE_PEAK * read_imagef(s1, nearest_sampler, position).x);
+        if (curved) v1 = powr(v1 / BLEND_PEAK, gamma);
         total = (w.y * v1) + total;
     }
     if (count > 2) {
-        float v2 = round(255.0f * read_imagef(s2, nearest_sampler, position).x);
-        if (curved) v2 = powr(v2 / 255.0f, gamma);
+        float v2 = round(STORAGE_PEAK * read_imagef(s2, nearest_sampler, position).x);
+        if (curved) v2 = powr(v2 / BLEND_PEAK, gamma);
         total = (w.z * v2) + total;
     }
     if (count > 3) {
-        float v3 = round(255.0f * read_imagef(s3, nearest_sampler, position).x);
-        if (curved) v3 = powr(v3 / 255.0f, gamma);
+        float v3 = round(STORAGE_PEAK * read_imagef(s3, nearest_sampler, position).x);
+        if (curved) v3 = powr(v3 / BLEND_PEAK, gamma);
         total = (w.w * v3) + total;
     }
     *sum = total;
 }
 
 kernel void blend_sources_resolve5(
-    global uchar *destination, int width,
+    global blend_pixel *destination, int width,
     read_only image2d_t s0, read_only image2d_t s1, read_only image2d_t s2,
     read_only image2d_t s3, read_only image2d_t s4,
     float4 w0, float w4, int count, float divisor, float gamma, int luma)
@@ -3889,61 +3902,61 @@ kernel void blend_sources_resolve5(
     float total = 0.0f;
     {
 #pragma OPENCL FP_CONTRACT OFF
-        float v0 = round(255.0f * read_imagef(s0, nearest_sampler, position).x);
-        if (curved) v0 = powr(v0 / 255.0f, gamma);
+        float v0 = round(STORAGE_PEAK * read_imagef(s0, nearest_sampler, position).x);
+        if (curved) v0 = powr(v0 / BLEND_PEAK, gamma);
         total = (w0.x * v0) + total;
         if (count > 1) {
-            float v1 = round(255.0f * read_imagef(s1, nearest_sampler, position).x);
-            if (curved) v1 = powr(v1 / 255.0f, gamma);
+            float v1 = round(STORAGE_PEAK * read_imagef(s1, nearest_sampler, position).x);
+            if (curved) v1 = powr(v1 / BLEND_PEAK, gamma);
             total = (w0.y * v1) + total;
         }
         if (count > 2) {
-            float v2 = round(255.0f * read_imagef(s2, nearest_sampler, position).x);
-            if (curved) v2 = powr(v2 / 255.0f, gamma);
+            float v2 = round(STORAGE_PEAK * read_imagef(s2, nearest_sampler, position).x);
+            if (curved) v2 = powr(v2 / BLEND_PEAK, gamma);
             total = (w0.z * v2) + total;
         }
         if (count > 3) {
-            float v3 = round(255.0f * read_imagef(s3, nearest_sampler, position).x);
-            if (curved) v3 = powr(v3 / 255.0f, gamma);
+            float v3 = round(STORAGE_PEAK * read_imagef(s3, nearest_sampler, position).x);
+            if (curved) v3 = powr(v3 / BLEND_PEAK, gamma);
             total = (w0.w * v3) + total;
         }
         if (count > 4) {
-            float v4 = round(255.0f * read_imagef(s4, nearest_sampler, position).x);
-            if (curved) v4 = powr(v4 / 255.0f, gamma);
+            float v4 = round(STORAGE_PEAK * read_imagef(s4, nearest_sampler, position).x);
+            if (curved) v4 = powr(v4 / BLEND_PEAK, gamma);
             total = (w4 * v4) + total;
         }
     }
     float value = total / divisor;
-    if (curved) value = 255.0f * powr(fmax(value, 0.0f), 1.0f / gamma);
-    destination[y * width + x] = (uchar)clamp(rint(value), 0.0f, 255.0f);
+    if (curved) value = BLEND_PEAK * powr(fmax(value, 0.0f), 1.0f / gamma);
+    destination[y * width + x] = (blend_pixel)clamp(rint(value), 0.0f, BLEND_PEAK);
 }
 
 kernel void blend_resolve_source(
-    global float *sums, global uchar *destination, float divisor, float gamma, uint luma,
+    global float *sums, global blend_pixel *destination, float divisor, float gamma, uint luma,
     read_only image2d_t source, float weight, int width)
 {
     size_t i = get_global_id(0);
     float total;
     {
 #pragma OPENCL FP_CONTRACT OFF
-        float value = round(255.0f *
+        float value = round(STORAGE_PEAK *
             read_imagef(source, nearest_sampler, (int2)(i % width, i / width)).x);
         float term = weight * value;
         total = term + sums[i];
     }
     float value = total / divisor;
-    if (gamma != 1.0f && i < luma) value = 255.0f * powr(fmax(value, 0.0f), 1.0f / gamma);
-    destination[i] = (uchar)clamp(rint(value), 0.0f, 255.0f);
+    if (gamma != 1.0f && i < luma) value = BLEND_PEAK * powr(fmax(value, 0.0f), 1.0f / gamma);
+    destination[i] = (blend_pixel)clamp(rint(value), 0.0f, BLEND_PEAK);
     sums[i] = 0.0f;
 }
 
 kernel void blend_resolve(
-    global float *sums, global uchar *destination, float divisor, float gamma, uint luma)
+    global float *sums, global blend_pixel *destination, float divisor, float gamma, uint luma)
 {
     size_t i = get_global_id(0);
     float value = sums[i] / divisor;
-    if (gamma != 1.0f && i < luma) value = 255.0f * powr(fmax(value, 0.0f), 1.0f / gamma);
-    destination[i] = (uchar)clamp(rint(value), 0.0f, 255.0f);
+    if (gamma != 1.0f && i < luma) value = BLEND_PEAK * powr(fmax(value, 0.0f), 1.0f / gamma);
+    destination[i] = (blend_pixel)clamp(rint(value), 0.0f, BLEND_PEAK);
     sums[i] = 0.0f;
 }
 
