@@ -160,7 +160,10 @@ pub(crate) unsafe fn build_state(
         let mask = crate::image::get(id, width, height)
             .filter(|_| video_format::is_cpu_source(&data.video_info) && data.reference_enabled());
         let uploaded = match (&mask, data.gpu.as_mut()) {
-            (Some(mask), Some(gpu)) => gpu.set_hold(&mask.pixels, width as usize, height as usize),
+            (Some(mask), Some(gpus)) => gpus
+                .cards
+                .iter_mut()
+                .try_for_each(|gpu| gpu.set_hold(&mask.pixels, width as usize, height as usize)),
             _ => Some(()),
         };
         if mask.is_none() || uploaded.is_none() {
@@ -388,7 +391,7 @@ unsafe fn collect_state(
 
     let wanted = mode <= 1 && render_mode == 2 && !options.cpu_render();
     let gpu = if wanted {
-        crate::gpu::GpuContext::new(
+        crate::gpu::GpuContext::all(
             i32::try_from(options.gpu_id()).unwrap_or(0),
             options.gpu_qn(),
             video_format::source_depth(&video_info)
@@ -400,7 +403,11 @@ unsafe fn collect_state(
         None
     };
     match gpu.as_ref() {
-        Some(g) => eprintln!("open-svpflow: GPU renderer active on {}", g.device_name()),
+        Some(gpus) => {
+            for gpu in &gpus.cards {
+                eprintln!("open-svpflow: GPU renderer active on {}", gpu.device_name());
+            }
+        }
         None if wanted => {
             static NOTICE: std::sync::Once = std::sync::Once::new();
             NOTICE.call_once(|| {

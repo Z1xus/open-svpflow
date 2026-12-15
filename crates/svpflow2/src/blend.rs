@@ -267,7 +267,7 @@ impl BlendState {
         {
             return Some(output);
         }
-        let gpu = self.inner.gpu.as_ref()?;
+        let gpu = held.device(&self.inner)?;
         let [(width, height), chroma, _] = sizes;
         let first_src = self
             .inner
@@ -730,7 +730,7 @@ unsafe extern "system" fn get_frame(
                 unsafe { *frame_data = Box::into_raw(held).cast() };
                 return std::ptr::null();
             }
-            let gpu = state.inner.gpu.as_ref();
+            let gpu = held.device(&state.inner);
             if let Some(gpu) = gpu {
                 gpu.retry();
             }

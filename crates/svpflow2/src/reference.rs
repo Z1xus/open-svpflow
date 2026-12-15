@@ -25,10 +25,18 @@ const RUN: i32 = 3;
 
 #[derive(Default)]
 pub(crate) struct Held {
+    device: std::sync::OnceLock<svpflow_host::hardware::Assignment>,
     cpu: crate::peel::Held,
     gpu: crate::gpu::LayerHeld,
     asked: Vec<i32>,
     pub(crate) more: bool,
+}
+
+impl Held {
+    pub(crate) fn device<'a>(&self, state: &'a FilterState) -> Option<&'a crate::gpu::GpuContext> {
+        let cards = state.gpu.as_ref()?;
+        Some(cards.get(self.device.get_or_init(|| cards.assign())))
+    }
 }
 
 struct Fetch {
@@ -206,11 +214,10 @@ impl FilterState {
         };
         let chunks = last / layer::CHUNK;
         let gpu_active =
-            self.render_mode == 2 && self.gpu.as_ref().is_some_and(|gpu| !gpu.cpu_render());
+            self.render_mode == 2 && held.device(self).is_some_and(|gpu| !gpu.cpu_render());
         let mut missing = if gpu_active {
             let chunk = n / layer::CHUNK;
-            self.gpu
-                .as_ref()
+            held.device(self)
                 .map(|gpu| gpu.layer_hold(chunk, chunks, &mut held.gpu))
                 .unwrap_or_default()
         } else if crate::video_format::is_cpu_source(&self.video_info)
@@ -1020,7 +1027,7 @@ impl FilterState {
             )
         };
         let fits_cpu = self.cpu_fits();
-        let output = if let Some(gpu) = self.gpu.as_ref() {
+        let output = if let Some(gpu) = held.device(self) {
             if blend.is_none() {
                 gpu.retry();
             }
@@ -1095,9 +1102,8 @@ impl FilterState {
         let gpu_cover = !cpu
             && !adaptive_blend
             && self.render_mode == 2
-            && self
-                .gpu
-                .as_ref()
+            && held
+                .device(self)
                 .is_some_and(|gpu| blend.is_none() || gpu.supports_blend_cover())
             && selected >= 21
             && params.sad.is_none();
@@ -1166,7 +1172,7 @@ impl FilterState {
         renderer.set_fast(params.fast, params.fast_cpu());
         if self.render_mode == 2
             && !cpu
-            && let Some(gpu) = self.gpu.as_ref()
+            && let Some(gpu) = held.device(self)
         {
             let linear = engine::gpu_linear(params, self.video_info.width);
             let kernel_params = engine::gpu_params(

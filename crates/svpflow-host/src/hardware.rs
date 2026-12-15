@@ -7,6 +7,92 @@ use crate::opencl::{
     CL_SUCCESS, ClUint, Handle, OpenCl,
 };
 
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+#[derive(Default)]
+struct Load {
+    active: u32,
+    nanos: u64,
+}
+
+pub struct Devices<T> {
+    pub cards: Box<[T]>,
+    loads: Arc<Mutex<Vec<Load>>>,
+}
+
+pub struct Assignment {
+    index: usize,
+    timing: Option<(Arc<Mutex<Vec<Load>>>, Instant)>,
+}
+
+impl Drop for Assignment {
+    fn drop(&mut self) {
+        if let Some((loads, start)) = &self.timing {
+            let elapsed = u64::try_from(start.elapsed().as_nanos())
+                .unwrap_or(u64::MAX)
+                .min(u64::MAX / 8);
+            let mut loads = loads.lock().unwrap_or_else(PoisonError::into_inner);
+            let load = &mut loads[self.index];
+            load.active -= 1;
+            load.nanos = if load.nanos == 0 {
+                elapsed
+            } else {
+                (7 * load.nanos + elapsed) / 8
+            };
+        }
+    }
+}
+
+impl<T> Devices<T> {
+    pub fn new(cards: Vec<T>) -> Option<Self> {
+        if cards.is_empty() {
+            return None;
+        }
+        let loads = (0..cards.len()).map(|_| Load::default()).collect();
+        Some(Self {
+            cards: cards.into_boxed_slice(),
+            loads: Arc::new(Mutex::new(loads)),
+        })
+    }
+
+    pub fn assign(&self) -> Assignment {
+        self.assign_if(|_| true).expect("nonempty device list")
+    }
+
+    pub fn assign_if(&self, eligible: impl Fn(&T) -> bool) -> Option<Assignment> {
+        if self.cards.len() == 1 {
+            return eligible(&self.cards[0]).then_some(Assignment {
+                index: 0,
+                timing: None,
+            });
+        }
+        let mut loads = self.loads.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = (0..loads.len())
+            .filter(|&i| eligible(&self.cards[i]))
+            .min_by_key(|&i| {
+                let load = &loads[i];
+                (
+                    if load.nanos == 0 && load.active > 0 {
+                        u64::MAX
+                    } else {
+                        load.nanos.saturating_mul(1 + u64::from(load.active))
+                    },
+                    load.active,
+                )
+            })?;
+        loads[index].active += 1;
+        Some(Assignment {
+            index,
+            timing: Some((Arc::clone(&self.loads), Instant::now())),
+        })
+    }
+
+    pub fn get(&self, assignment: &Assignment) -> &T {
+        &self.cards[assignment.index]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuVendor {
     Nvidia,

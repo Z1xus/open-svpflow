@@ -106,7 +106,8 @@ pub(crate) fn analyse(
             .filter(|_| {
                 !prefer_cpu_overlap
                     && params.gpu_mode == 1
-                    && gpu::refine_gpu().is_some_and(gpu::RefineGpu::chain_ready)
+                    && gpu::refine_gpu()
+                        .is_some_and(|gpus| gpus.cards.iter().any(gpu::RefineGpu::chain_ready))
             })
             .and_then(|_| chain::ChainPlan::new(params, first, second));
         #[cfg(target_arch = "wasm32")]
@@ -149,6 +150,10 @@ pub(crate) fn analyse(
         .then(gpu::refine_gpu)
         .flatten();
         let order = keys.map_or(0, |k| k[0].1.min(k[1].1));
+        #[cfg(not(target_arch = "wasm32"))]
+        let selected = gpu.map(|cards| (cards, cards.assign()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let gpu = selected.as_ref().map(|(cards, slot)| cards.get(slot));
         let mut session = gpu.map(|gpu| gpu.session(order));
         if let Some(session) = session.as_mut() {
             let keys = keys.unwrap_or_default();
@@ -522,7 +527,9 @@ fn run_chain<'o>(
             Some(cpu_search(params, plan, frames)?)
         };
         let staged = frames.map(zero_pads);
-        let mut session = gpu::refine_gpu()?.session(keys[0].1.min(keys[1].1));
+        let gpus = gpu::refine_gpu()?;
+        let assignment = gpus.assign_if(gpu::RefineGpu::chain_ready)?;
+        let mut session = gpus.get(&assignment).session(keys[0].1.min(keys[1].1));
         for (slot, (frame, key)) in frames.into_iter().zip(keys).enumerate() {
             let level = frame.level(0);
             let planes = gpu::Planes {

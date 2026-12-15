@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use svpflow_host::context::{
     SharedSource, plane_fingerprint, publish_source, purge_sources, unpublish_mems,
 };
-use svpflow_host::hardware::{GpuProfile, GpuVendor};
+use svpflow_host::hardware::{Devices, GpuProfile, GpuVendor};
 use svpflow_host::opencl::{
     CL_DEVICE_EXTENSIONS, CL_FALSE, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, CL_MAP_READ,
     CL_MEM_ALLOC_HOST_PTR, CL_MEM_READ_WRITE, CL_SUCCESS, CL_TRUE, ClInt, ClUint, FnKernelInfo,
@@ -306,7 +306,7 @@ struct Unit {
 }
 
 pub(crate) struct RefineGpu {
-    cl: OpenCl,
+    cl: std::sync::Arc<OpenCl>,
     context: usize,
     device: usize,
     caps: SearchCaps,
@@ -433,17 +433,23 @@ pub(crate) struct Planes<'a> {
     pub(crate) uses: u32,
 }
 
-static GPU: OnceLock<Option<RefineGpu>> = OnceLock::new();
+static GPU: OnceLock<Option<Devices<RefineGpu>>> = OnceLock::new();
 
-pub(crate) fn refine_gpu() -> Option<&'static RefineGpu> {
+pub(crate) fn refine_gpu() -> Option<&'static Devices<RefineGpu>> {
     GPU.get_or_init(|| unsafe { RefineGpu::new() }).as_ref()
 }
 
 pub(crate) fn trim() {
     purge_sources();
-    if let Some(Some(gpu)) = GPU.get()
-        && let Ok(mut pool) = gpu.pool.lock()
+    for gpu in GPU
+        .get()
+        .and_then(Option::as_ref)
+        .into_iter()
+        .flat_map(|g| &g.cards)
     {
+        let Ok(mut pool) = gpu.pool.lock() else {
+            continue;
+        };
         for (mem, _) in pool.drain(..) {
             unsafe { (gpu.cl.ReleaseMemObject)(mem as Handle) };
         }
@@ -451,9 +457,15 @@ pub(crate) fn trim() {
 }
 
 pub(crate) fn purge(id: usize) {
-    if let Some(Some(gpu)) = GPU.get()
-        && let Ok(mut cache) = gpu.cache.lock()
+    for gpu in GPU
+        .get()
+        .and_then(Option::as_ref)
+        .into_iter()
+        .flat_map(|g| &g.cards)
     {
+        let Ok(mut cache) = gpu.cache.lock() else {
+            continue;
+        };
         cache.recent.retain(|e| e.key.0 != id);
         cache
             .live
@@ -480,8 +492,9 @@ impl RefineGpu {
         }
     }
 
-    unsafe fn new() -> Option<Self> {
-        let cl = unsafe { OpenCl::load().ok()? };
+    unsafe fn new() -> Option<Devices<Self>> {
+        let cl = std::sync::Arc::new(unsafe { OpenCl::load().ok()? });
+        let mut cards = Vec::new();
         for device in unsafe { cl.gpu_devices(None) } {
             let mut err = 0;
             let context = svpflow_host::context::shared(device, || {
@@ -521,8 +534,8 @@ impl RefineGpu {
             if units.is_empty() {
                 continue;
             }
-            return Some(Self {
-                cl,
+            let card = Self {
+                cl: std::sync::Arc::clone(&cl),
                 context: context as usize,
                 device: device as usize,
                 caps,
@@ -540,9 +553,10 @@ impl RefineGpu {
                 }),
                 admitted: std::sync::Condvar::new(),
                 units,
-            });
+            };
+            cards.push(card);
         }
-        None
+        Devices::new(cards)
     }
 
     fn expand_program(&self) -> Option<usize> {

@@ -89,7 +89,7 @@ const CL_FLOAT: ClUint = 0x10DE;
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct GpuContext {
-    cl: OpenCl,
+    cl: std::sync::Arc<OpenCl>,
     context: ClContext,
     device: ClDeviceId,
     profile: GpuProfile,
@@ -461,20 +461,33 @@ impl GpuContext {
     }
 
     pub fn new(gpuid: i32, qn: i64, depth: u32, linear: bool) -> Option<Self> {
-        let units = usize::try_from(qn)
-            .unwrap_or(DEFAULT_UNITS)
-            .clamp(MIN_UNITS, MAX_UNITS);
-        unsafe { Self::try_new(gpuid, units, depth, linear) }.ok()
+        unsafe { Self::open(gpuid, qn, depth, linear, false) }
+            .ok()?
+            .pop()
     }
 
-    unsafe fn try_new(
+    pub fn all(
         gpuid: i32,
-        num_units: usize,
+        qn: i64,
         depth: u32,
         linear: bool,
-    ) -> Result<Self, String> {
-        let cl = unsafe { OpenCl::load()? };
+    ) -> Option<svpflow_host::hardware::Devices<Self>> {
+        let cards = unsafe { Self::open(gpuid, qn, depth, linear, gpuid < 0) }.ok()?;
+        svpflow_host::hardware::Devices::new(cards)
+    }
 
+    unsafe fn open(
+        gpuid: i32,
+        qn: i64,
+        depth: u32,
+        linear: bool,
+        all: bool,
+    ) -> Result<Vec<Self>, String> {
+        let num_units = usize::try_from(qn)
+            .unwrap_or(DEFAULT_UNITS)
+            .clamp(MIN_UNITS, MAX_UNITS);
+        let cl = std::sync::Arc::new(unsafe { OpenCl::load()? });
+        let mut cards = Vec::new();
         for device in unsafe { cl.gpu_devices(usize::try_from(gpuid).ok()) } {
             let Some(&Shared {
                 context,
@@ -615,8 +628,8 @@ impl GpuContext {
             };
             let blend_slots = std::sync::Arc::new(blend::Slots::new(units.len()));
             let readbacks = std::sync::Arc::new(blend::Slots::new(2 * units.len()));
-            return Ok(Self {
-                cl,
+            cards.push(Self {
+                cl: std::sync::Arc::clone(&cl),
                 context,
                 device,
                 profile,
@@ -668,8 +681,11 @@ impl GpuContext {
                 vram,
                 reserve: total.unwrap_or(0) / RESERVE_SHARE,
             });
+            if !all {
+                break;
+            }
         }
-        Err("no usable GPU device".into())
+        Ok(cards)
     }
 
     pub fn is_linear(&self) -> bool {

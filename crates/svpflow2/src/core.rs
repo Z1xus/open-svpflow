@@ -77,7 +77,7 @@ pub(crate) struct FilterState {
     pub(crate) video_info: vs::VideoInfo,
     pub(crate) super_info: Option<vs::VideoInfo>,
 
-    pub(crate) gpu: Option<crate::gpu::GpuContext>,
+    pub(crate) gpu: Option<svpflow_host::hardware::Devices<crate::gpu::GpuContext>>,
 
     pub(crate) nvof: Option<crate::nvof::NvofContext>,
 
@@ -1922,7 +1922,9 @@ impl FilterState {
             algo
         };
         let used_gpu = gpu_candidate
-            && self.gpu.as_ref().is_some_and(|gpu| {
+            && self.gpu.as_ref().is_some_and(|gpus| {
+                let assignment = gpus.assign();
+                let gpu = gpus.get(&assignment);
                 gpu_render_frame(
                     gpu,
                     &cpu,
