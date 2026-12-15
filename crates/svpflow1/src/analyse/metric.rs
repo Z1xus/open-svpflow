@@ -2,7 +2,7 @@
     target_arch = "x86_64",
     any(target_feature = "avx2", target_feature = "ssse3")
 ))]
-use core::arch::x86_64::{__m128i, _mm_unpacklo_epi64};
+use core::arch::x86_64::__m128i;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use core::arch::x86_64::{
     __m256i, _mm256_abs_epi16, _mm256_add_epi16, _mm256_add_epi32, _mm256_add_epi64,
@@ -14,7 +14,7 @@ use core::arch::x86_64::{
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
     _mm_add_epi32, _mm_add_epi64, _mm_cvtsi128_si32, _mm_loadl_epi64, _mm_loadu_si128,
-    _mm_sad_epu8, _mm_setzero_si128, _mm_shuffle_epi32,
+    _mm_sad_epu8, _mm_setzero_si128, _mm_shuffle_epi32, _mm_unpacklo_epi64,
 };
 
 pub(crate) type Kernel = fn(&[u8], &[u8], usize) -> u32;
@@ -700,11 +700,7 @@ fn satd_rows32<const H: usize>(src: &[u8], reference: &[u8], pitch: usize) -> u3
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-unsafe fn satd_rows32_avx512<const H: usize>(
-    src: &[u8],
-    reference: &[u8],
-    pitch: usize,
-) -> u32 {
+unsafe fn satd_rows32_avx512<const H: usize>(src: &[u8], reference: &[u8], pitch: usize) -> u32 {
     use core::arch::x86_64::{
         _mm512_add_epi32, _mm512_madd_epi16, _mm512_reduce_add_epi32, _mm512_set1_epi32,
         _mm512_setzero_si512,
@@ -1517,14 +1513,23 @@ unsafe fn satd_4x4_pair_avx2(src: [&[u8]; 2], reference: [&[u8]; 2], pitch: usiz
     let hmul = hmul_avx2();
     let load = |pair: [&[u8]; 2], stride: usize, y: usize| {
         let a = _mm_cvtsi32_si128(unsafe {
-            pair[0].as_ptr().add(y * stride).cast::<i32>().read_unaligned()
+            pair[0]
+                .as_ptr()
+                .add(y * stride)
+                .cast::<i32>()
+                .read_unaligned()
         });
         let b = _mm_cvtsi32_si128(unsafe {
-            pair[1].as_ptr().add(y * stride).cast::<i32>().read_unaligned()
+            pair[1]
+                .as_ptr()
+                .add(y * stride)
+                .cast::<i32>()
+                .read_unaligned()
         });
         widen_16_avx2(_mm_unpacklo_epi32(a, b), hmul)
     };
-    let diff = std::array::from_fn(|y| _mm256_sub_epi16(load(src, 4, y), load(reference, pitch, y)));
+    let diff =
+        std::array::from_fn(|y| _mm256_sub_epi16(load(src, 4, y), load(reference, pitch, y)));
     horizontal_sum(_mm256_madd_epi16(tile_maxima(diff), _mm256_set1_epi32(1)))
 }
 
