@@ -10,7 +10,7 @@ rust-version = "1.89"
 crate-type = ["rlib"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-libloading = "0.9.0"
+libloading = "0.9.1"
 
 [lints.clippy]
 all = "warn"

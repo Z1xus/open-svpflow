@@ -15,7 +15,7 @@ svpflow-core = { path = "../svpflow-core" }
 svpflow1 = { path = "../svpflow1" }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-wasm-bindgen = "0.2.126"
+wasm-bindgen = "0.2.130"
 wasm-bindgen-rayon = { version = "1.3.0", features = ["no-bundler"] }
 
 [lints.rust]
