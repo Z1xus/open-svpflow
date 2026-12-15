@@ -17,7 +17,11 @@ pub const READ_AHEAD: i32 = 64;
 fn memory() -> Option<usize> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find(|line| line.starts_with("MemTotal:"))?;
-    Some(line.split_whitespace().nth(1)?.parse::<usize>().ok()? * 1024)
+    let total = line.split_whitespace().nth(1)?.parse::<usize>().ok()? * 1024;
+    let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    Some(total.min(limit.unwrap_or(total)))
 }
 
 #[cfg(windows)]
@@ -303,7 +307,13 @@ struct Source {
     pending: Mutex<SourceQueue>,
 }
 
+struct MapQueue {
+    active: usize,
+    jobs: BinaryHeap<SourceJob>,
+}
+
 struct Mapped {
+    lanes: OnceLock<(usize, Mutex<MapQueue>)>,
     input: Arc<Node>,
     need: Need,
     render: Render,
@@ -360,7 +370,8 @@ impl Cache {
     fn limit(&self) -> usize {
         self.frame_max
             .saturating_mul(160)
-            .clamp(256 << 20, budget())
+            .max(256 << 20)
+            .min(budget())
     }
 }
 
@@ -414,6 +425,7 @@ struct Queue {
     count: u64,
     target: usize,
     live: usize,
+    running: usize,
 }
 
 struct Pool {
@@ -431,6 +443,7 @@ static WORKERS: Pool = Pool {
         count: 0,
         target: 0,
         live: 0,
+        running: 0,
     }),
     ready: Condvar::new(),
     exited: Condvar::new(),
@@ -526,9 +539,13 @@ impl Pool {
     }
 
     fn grow(&'static self, queue: &mut Queue) {
+        let needed = queue.target.min(queue.running + queue.jobs.len());
+        if queue.live >= needed {
+            return;
+        }
         let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
         handles.retain(|handle| !handle.is_finished());
-        while queue.live < queue.target {
+        while queue.live < needed {
             queue.live += 1;
             handles.push(std::thread::spawn(move || self.work()));
         }
@@ -565,9 +582,11 @@ impl Pool {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(job) = queue.jobs.pop() {
+                queue.running += 1;
                 drop(queue);
                 (job.run)();
                 queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                queue.running -= 1;
             } else if queue.live > queue.target {
                 queue.live -= 1;
                 self.exited.notify_all();
@@ -740,10 +759,35 @@ impl Node {
             .unwrap_or_else(|| Err(Arc::from(c"no frame")))
     }
 
-    pub fn window(&self) -> i32 {
-        let workers = threads();
-        let max_ahead = (workers * 3).clamp(24, (READ_AHEAD as usize * 3) / 4);
+    pub fn map_parallelism(&self, count: usize) {
+        if let Kind::Mapped(mapped) = &self.kind {
+            mapped.lanes.get_or_init(|| {
+                (
+                    count,
+                    Mutex::new(MapQueue {
+                        active: 0,
+                        jobs: BinaryHeap::new(),
+                    }),
+                )
+            });
+        }
+    }
+
+    pub fn window(&self, step: i32) -> i32 {
+        let mut workers = threads();
         let frames = budget() / 4 / self.bytes().max(1);
+        if let Kind::Mapped(mapped) = &self.kind
+            && let Some((limit, _)) = mapped.lanes.get()
+        {
+            if step > 1 {
+                let ahead = frames.min(limit.saturating_mul(2)).max(4);
+                return i32::try_from(ahead).unwrap_or(READ_AHEAD).min(READ_AHEAD);
+            }
+            workers = workers.min(*limit + 1);
+        } else if step > 1 {
+            return 4;
+        }
+        let max_ahead = (workers * 3).clamp(24, (READ_AHEAD as usize * 3) / 4);
         let frames = frames.min(6 * workers).clamp(4, max_ahead);
         i32::try_from(frames).unwrap_or(24)
     }
@@ -829,7 +873,7 @@ impl Node {
         if let Some(index) = state.ahead.iter().position(|(frame, _)| *frame == n) {
             return Ok(state.ahead.swap_remove(index).1);
         }
-        let reach = (self.window() * 5).clamp(128, 256);
+        let reach = (self.window(1) * 5).clamp(128, 256);
         let first = if n < state.next || n - state.next > reach {
             n
         } else {
@@ -940,8 +984,46 @@ impl Task {
             context.frames.push(((node.id(), n), cell));
         }
         if self.waiting.fetch_sub(1, Ordering::AcqRel) == 1 {
-            pool().spawn(self.priority, move || self.run());
+            self.schedule();
         }
+    }
+
+    fn schedule(self: Arc<Self>) {
+        if let Kind::Mapped(mapped) = &self.node.kind
+            && let Some((limit, pending)) = mapped.lanes.get()
+            && !unsafe { (*self.context.get()).passthrough }
+        {
+            let mut queue = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if queue.active >= *limit {
+                queue.jobs.push(SourceJob {
+                    order: Reverse((self.priority, self.n, 0)),
+                    task: Arc::clone(&self),
+                });
+                return;
+            }
+            queue.active += 1;
+            drop(queue);
+            return self.dispatch();
+        }
+        pool().spawn(self.priority, move || self.run());
+    }
+
+    fn dispatch(self: Arc<Self>) {
+        pool().spawn(self.priority, move || {
+            let node = Arc::clone(&self.node);
+            self.run();
+            if let Kind::Mapped(mapped) = &node.kind
+                && let Some((_, pending)) = mapped.lanes.get()
+            {
+                let mut queue = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(next) = queue.jobs.pop() {
+                    drop(queue);
+                    next.task.dispatch();
+                } else {
+                    queue.active -= 1;
+                }
+            }
+        });
     }
 
     fn run(self: Arc<Self>) {
@@ -1045,7 +1127,7 @@ impl Task {
         self.cell.ready.notify_all();
         for waiter in waiters {
             if waiter.waiting.fetch_sub(1, Ordering::AcqRel) == 1 {
-                pool().spawn(waiter.priority, move || waiter.run());
+                waiter.schedule();
             }
         }
     }
@@ -1190,6 +1272,7 @@ impl Host {
             host: Arc::clone(self),
             info: UnsafeCell::new(info),
             kind: Kind::Mapped(Mapped {
+                lanes: OnceLock::new(),
                 input,
                 need,
                 render,

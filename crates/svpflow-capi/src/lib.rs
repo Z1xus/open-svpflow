@@ -190,6 +190,15 @@ pub unsafe extern "C" fn osvp_map(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn osvp_map_parallelism(clip: *const Clip, count: i32) {
+    if let Ok(limit) = usize::try_from(count)
+        && limit > 0
+    {
+        unsafe { &*clip }.node.map_parallelism(limit);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn osvp_map_pass(
     context: *const Context,
     info: *const VideoInfo,
@@ -533,11 +542,7 @@ pub unsafe extern "C" fn osvp_get_frame_step(clip: *const Clip, n: i32, step: i3
             pending.clear();
         }
         if step > 0 {
-            let window = if step == 1 {
-                usize::try_from(clip.node.window()).unwrap_or(4)
-            } else {
-                4
-            };
+            let window = usize::try_from(clip.node.window(step)).unwrap_or(4);
             let mut next = pending.back().map_or(n, |&(frame, _)| frame);
             for _ in 0..2 {
                 let Some(frame) = next.checked_add(step) else {

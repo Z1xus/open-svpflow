@@ -91,6 +91,7 @@ osvp_clip *osvp_unpeel(const osvp_context *context, const osvp_clip *clip,
 void osvp_clip_info(const osvp_clip *clip, osvp_video_info *info);
 void osvp_clip_free(osvp_clip *clip);
 
+void osvp_map_parallelism(const osvp_clip *clip, int32_t count);
 void osvp_clip_set_end(const osvp_clip *clip, int32_t last);
 const osvp_frame *osvp_get_frame(const osvp_clip *clip, int32_t n);
 const osvp_frame *osvp_get_frame_step(const osvp_clip *clip, int32_t n, int32_t step);
