@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 258" role="img" aria-labelledby="title desc">
+  <title id="title">CPU and GPU throughput in frames per second (FPS)</title>
+  <desc id="desc">The faster and medium presets compare SVPFlow with open-svpflow Exact and Fast. Both plots use the same scale. Multipliers show speedup over SVPFlow.</desc>
+  <view id="stacked" viewBox="0 0 534 516"/>
+  <style>
+    text { font: 15px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-variant-numeric: tabular-nums; fill: #1f2328 }
+    .heading { font-size: 16px; font-weight: 600 }
+    .preset { font-weight: 600 }
+    #axis text, tspan { font-size: 14px; font-weight: 400; fill: #59636e }
+    .values text { stroke: #ffffff; stroke-width: 5px; stroke-linejoin: round; paint-order: stroke fill }
+    .svp { fill: #8894a2 }
+    .exact { fill: #659fe1 }
+    .fast { fill: #126ac5 }
+    #stacked:target ~ .gpu { transform: translate(170px, 258px) }
+    @media (max-width: 450px) {
+      text, .heading { font-size: 17px }
+      #axis text, tspan { font-size: 16px }
+    }
+  </style>
+  <rect width="900" height="516" fill="#ffffff"/>
+  <defs>
+    <g id="axis" text-anchor="middle">
+      <path stroke="#dce2e8" d="M77.5 52v197M154.5 52v197M231.5 52v197"/>
+      <path stroke="#b9c3cf" d="M.5 52v197"/>
+      <text y="44">0</text>
+      <text x="77" y="44">2,000</text>
+      <text x="154" y="44">4,000</text>
+      <text x="231" y="44">6,000</text>
+    </g>
+    <g id="modes" text-anchor="end">
+      <text y="75">SVPFlow</text>
+      <text y="103">Exact</text>
+      <text y="131">Fast</text>
+    </g>
+  </defs>
+  <g id="labels">
+    <text class="preset" y="103">faster</text>
+    <text class="preset" y="209">medium</text>
+    <use href="#modes" x="154"/>
+    <use href="#modes" x="154" y="106"/>
+  </g>
+  <use href="#labels" y="258"/>
+  <g transform="translate(170 0)">
+    <text class="heading" y="20">CPU <tspan>(FPS)</tspan></text>
+    <use href="#axis"/>
+    <g class="values" transform="translate(0 70)">
+      <rect class="svp" y="-9" width="26.4" height="18" rx="2"/>
+      <rect class="exact" y="19" width="75.79" height="18" rx="2"/>
+      <rect class="fast" y="47" width="189.41" height="18" rx="2"/>
+      <text x="35.4" y="5">685.7</text>
+      <text x="84.79" y="33">1,968.7<tspan dx="9">2.87×</tspan></text>
+      <text x="198.41" y="61">4,919.8<tspan dx="9">7.17×</tspan></text>
+    </g>
+    <g class="values" transform="translate(0 176)">
+      <rect class="svp" y="-9" width="18.73" height="18" rx="2"/>
+      <rect class="exact" y="19" width="47.16" height="18" rx="2"/>
+      <rect class="fast" y="47" width="147.82" height="18" rx="2"/>
+      <text x="27.73" y="5">486.4</text>
+      <text x="56.16" y="33">1,225.0<tspan dx="9">2.52×</tspan></text>
+      <text x="156.82" y="61">3,839.6<tspan dx="9">7.89×</tspan></text>
+    </g>
+  </g>
+  <g class="gpu" transform="translate(542 0)">
+    <text class="heading" y="20">GPU <tspan>(FPS)</tspan></text>
+    <use href="#axis"/>
+    <g class="values" transform="translate(0 70)">
+      <rect class="svp" y="-9" width="55.57" height="18" rx="2"/>
+      <rect class="exact" y="19" width="111" height="18" rx="2"/>
+      <rect class="fast" y="47" width="234.79" height="18" rx="2"/>
+      <text x="64.57" y="5">1,443.3</text>
+      <text x="120" y="33">2,883.0<tspan dx="9">2.00×</tspan></text>
+      <text x="243.79" y="61">6,098.5<tspan dx="9">4.23×</tspan></text>
+    </g>
+    <g class="values" transform="translate(0 176)">
+      <rect class="svp" y="-9" width="18.37" height="18" rx="2"/>
+      <rect class="exact" y="19" width="58.16" height="18" rx="2"/>
+      <rect class="fast" y="47" width="118.33" height="18" rx="2"/>
+      <text x="27.37" y="5">477.2</text>
+      <text x="67.16" y="33">1,510.7<tspan dx="9">3.17×</tspan></text>
+      <text x="127.33" y="61">3,073.6<tspan dx="9">6.44×</tspan></text>
+    </g>
+  </g>
+</svg>
