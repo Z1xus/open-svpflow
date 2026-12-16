@@ -30,11 +30,16 @@ jobs:
           TZ: UTC
         run: |
           cd dist
+          pids=()
           for target in */; do
-            chmod 644 "$target"/*
-            touch -t 198001010000 "$target"/*
-            zip -0 -X -j "${target%/}.zip" "$target"/*
+            (
+              chmod 644 "$target"/*
+              touch -t 198001010000 "$target"/*
+              zip -0 -X -j "${target%/}.zip" "$target"/*
+            ) &
+            pids+=("$!")
           done
+          for pid in "${pids[@]}"; do wait "$pid"; done
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}

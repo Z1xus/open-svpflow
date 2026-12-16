@@ -47,7 +47,7 @@ jobs:
           SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
           export SOURCE_DATE_EPOCH
           for dir in bin/*/; do
-            SVPFLOW_BIN="$dir" pipx run build --wheel --outdir wheels
+            SVPFLOW_BIN="$dir" pipx run --spec 'hatchling>=1.33' hatchling build -t wheel -d wheels
           done
           wheels=(wheels/*.whl)
           test "${#wheels[@]}" -eq 5
@@ -56,6 +56,7 @@ jobs:
         with:
           name: wheels
           path: wheels/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 

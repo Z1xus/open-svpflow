@@ -8,24 +8,17 @@ permissions:
 
 jobs:
   build:
+    name: ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            container: rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            container: rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922
-          - runner: macos-26
-            target: aarch64-apple-darwin
-          - runner: macos-26-intel
-            target: x86_64-apple-darwin
-    runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container }}
+        target:
+          - x86_64-pc-windows-msvc
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    runs-on: ubuntu-24.04
     defaults:
       run:
         shell: bash
@@ -36,40 +29,45 @@ jobs:
       - uses: actions/cache@v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            /usr/local/cargo/registry
-            /usr/local/cargo/git
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
-      - name: Windows tools
-        if: runner.os == 'Windows'
-        shell: cmd
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target/ci
+          key: tools-${{ matrix.target }}-${{ hashFiles('.github/build.sh', 'Cargo.lock') }}
+          restore-keys: |
+            tools-${{ matrix.target }}-${{ hashFiles('.github/build.sh') }}-
+            tools-${{ matrix.target }}-
+      - name: Linker tools
         run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -property installationPath`) do set "VS_INSTALL=%%i"
-          if not defined VS_INSTALL exit /b 1
-          call "%VS_INSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64 10.0.26100.0 -vcvars_ver=14.44.35207
-          if errorlevel 1 exit /b 1
-          if not "%VCToolsVersion%"=="14.44.35207" exit /b 1
-          echo PATH=%PATH%>> "%GITHUB_ENV%"
-          echo LIB=%LIB%>> "%GITHUB_ENV%"
-          echo INCLUDE=%INCLUDE%>> "%GITHUB_ENV%"
-          echo VCINSTALLDIR=%VCINSTALLDIR%>> "%GITHUB_ENV%"
-          echo VCToolsVersion=%VCToolsVersion%>> "%GITHUB_ENV%"
-          echo VCToolsInstallDir=%VCToolsInstallDir%>> "%GITHUB_ENV%"
-          echo WindowsSdkDir=%WindowsSdkDir%>> "%GITHUB_ENV%"
-          echo WindowsSDKVersion=%WindowsSDKVersion%>> "%GITHUB_ENV%"
-      - name: Apple tools
-        if: runner.os == 'macOS'
-        run: |
-          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
-          test "$(xcodebuild -version | tail -1)" = 'Build version 17F113'
-          test "$(xcrun --sdk macosx --show-sdk-version)" = '26.5'
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld llvm
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
-        run: bash .github/build.sh "$TARGET"
+        run: |
+          bash .github/build.sh "$TARGET"
+          case "$TARGET" in
+            *-linux-gnu)
+              for lib in dist/*.so; do
+                max=$(llvm-readobj --dyn-symbols "$lib" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -1 || true)
+                [[ -z "$max" || "$(printf '%s\nGLIBC_2.34\n' "$max" | sort -V | tail -1)" == GLIBC_2.34 ]]
+              done
+              ;;
+            *-windows-msvc)
+              llvm-readobj --coff-exports dist/svpflow1_vs.dll | grep -q 'VapourSynthPluginInit2'
+              llvm-readobj --coff-exports dist/svpflow2_vs.dll | grep -q 'VapourSynthPluginInit2'
+              ;;
+            aarch64-apple-darwin)
+              for lib in dist/*.dylib; do
+                file "$lib" | grep -q 'Mach-O 64-bit arm64'
+                llvm-objdump --macho --private-headers "$lib" | grep -q 'LC_CODE_SIGNATURE'
+              done
+              ;;
+            x86_64-apple-darwin)
+              for lib in dist/*.dylib; do
+                file "$lib" | grep -q 'Mach-O 64-bit x86_64'
+              done
+              ;;
+          esac
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ matrix.target }}

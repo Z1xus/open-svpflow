@@ -8,7 +8,8 @@ fn main() {
     }
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-        println!("cargo:rustc-cdylib-link-arg=/DEF:{dir}\\svpflow2_vs.def");
+        let def = std::path::Path::new(&dir).join("svpflow2_vs.def");
+        println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def.display());
         println!("cargo:rustc-cdylib-link-arg=/Brepro");
     }
 }
