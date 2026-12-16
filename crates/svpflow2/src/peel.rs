@@ -442,27 +442,33 @@ fn size(info: &vs::VideoInfo) -> (usize, usize) {
 unsafe fn layer_selection(
     input: vs::ConstRaw,
     vsapi: vs::ConstRaw,
-) -> Result<svpflow_core::params::GpuSelection, String> {
+) -> Result<(bool, svpflow_core::params::GpuSelection), String> {
     let (Some(get_data), Some(get_size)) = (unsafe {
         (
             vs::table_fn::<vs::PropGetData>(vsapi, vs::PROP_GET_DATA),
             vs::table_fn::<vs::PropGetDataSize>(vsapi, vs::PROP_GET_DATA_SIZE),
         )
     }) else {
-        return Ok(svpflow_core::params::GpuSelection::Auto);
+        return Ok((true, svpflow_core::params::GpuSelection::Auto));
     };
     let mut error = 0;
     let ptr = unsafe { get_data(input, c"opt".as_ptr(), 0, &raw mut error) };
     if ptr.is_null() || error != 0 {
-        return Ok(svpflow_core::params::GpuSelection::Auto);
+        return Ok((true, svpflow_core::params::GpuSelection::Auto));
     }
     let size = unsafe { get_size(input, c"opt".as_ptr(), 0, &raw mut error) };
     if size <= 0 || error != 0 {
-        return Ok(svpflow_core::params::GpuSelection::Auto);
+        return Ok((true, svpflow_core::params::GpuSelection::Auto));
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size as usize) };
     let value = crate::params::parse(bytes)?;
-    value.gpu_selection()
+    let use_gpu = value.int_at(&["gpu"]).unwrap_or(1) != 0;
+    let selection = if use_gpu {
+        value.gpu_selection()?
+    } else {
+        svpflow_core::params::GpuSelection::Auto
+    };
+    Ok((use_gpu, selection))
 }
 
 pub(crate) unsafe extern "system" fn create_layer(
@@ -475,7 +481,7 @@ pub(crate) unsafe extern "system" fn create_layer(
     let Some((nodes, [info, _])) = (unsafe { clips(input, vsapi, [c"clip", c"vectors"]) }) else {
         return 0;
     };
-    let selection = match unsafe { layer_selection(input, vsapi) } {
+    let (use_gpu, selection) = match unsafe { layer_selection(input, vsapi) } {
         Ok(selection) => selection,
         Err(message) => {
             unsafe { vs::free_nodes(nodes, vsapi) };
@@ -515,25 +521,27 @@ pub(crate) unsafe extern "system" fn create_layer(
         let coupled = (vdata != 0)
             .then(|| svpflow_host::context::lookup_plan(vdata as usize))
             .flatten();
-        let gpu = GpuContext::open_single(&selection, coupled.as_ref(), 2, 8, false)
-            .map_err(|e| format!("SVLayer: {e}"))?
-            .map(|context| {
-                let mut reference = svpflow_core::smooth_options::Options::for_mode(0).reference();
-                reference.cubic = 0;
-                let shape = FieldShape::from_data(&data);
-                let chroma = video_format::chroma_divisors(&info);
-                let size = (info.width, info.height);
-                Box::new(Gpu {
-                    context,
-                    params: engine::gpu_params(
-                        &reference, &data, size, chroma, 13, 256, false, false,
-                    ),
-                    grid: (
-                        shape.packed_width() as usize,
-                        shape.packed_height() as usize,
-                    ),
-                })
-            });
+        let gpu = if use_gpu {
+            GpuContext::open_single(&selection, coupled.as_ref(), 2, 8, false)
+                .map_err(|e| format!("SVLayer: {e}"))?
+        } else {
+            None
+        }
+        .map(|context| {
+            let mut reference = svpflow_core::smooth_options::Options::for_mode(0).reference();
+            reference.cubic = 0;
+            let shape = FieldShape::from_data(&data);
+            let chroma = video_format::chroma_divisors(&info);
+            let size = (info.width, info.height);
+            Box::new(Gpu {
+                context,
+                params: engine::gpu_params(&reference, &data, size, chroma, 13, 256, false, false),
+                grid: (
+                    shape.packed_width() as usize,
+                    shape.packed_height() as usize,
+                ),
+            })
+        });
         Ok(State {
             kind: Kind::Layer {
                 data,

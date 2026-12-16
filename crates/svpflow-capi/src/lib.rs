@@ -26,6 +26,8 @@ const FORMATS: [i32; 6] = [
 const GPU_AVAILABLE: u32 = 1 << 0;
 const GPU_COMPILER: u32 = 1 << 1;
 const GPU_IMAGES: u32 = 1 << 2;
+const GPU_UUID: u32 = 1 << 3;
+const GPU_PCI: u32 = 1 << 4;
 
 #[repr(C)]
 pub struct GpuInfo {
@@ -37,6 +39,8 @@ pub struct GpuInfo {
     flags: u32,
     name: [c_char; 256],
     driver: [c_char; 128],
+    uuid: [u8; 16],
+    pci: [u32; 4],
 }
 
 #[repr(C)]
@@ -164,6 +168,18 @@ pub unsafe extern "C" fn osvp_gpu_info(index: i32, out: *mut GpuInfo) -> i32 {
     if info.image_support {
         flags |= GPU_IMAGES;
     }
+    let uuid = if let Some(uuid) = info.uuid {
+        flags |= GPU_UUID;
+        uuid
+    } else {
+        [0; 16]
+    };
+    let pci = if let Some(pci) = info.pci {
+        flags |= GPU_PCI;
+        pci
+    } else {
+        [0; 4]
+    };
     let mut result = GpuInfo {
         size: expected,
         index: i32::try_from(info.raw_index).unwrap_or(-1),
@@ -177,6 +193,8 @@ pub unsafe extern "C" fn osvp_gpu_info(index: i32, out: *mut GpuInfo) -> i32 {
         flags,
         name: [0; 256],
         driver: [0; 128],
+        uuid,
+        pci,
     };
     copy_cstr(&mut result.name, &info.name);
     copy_cstr(&mut result.driver, &info.driver);
@@ -700,11 +718,37 @@ pub unsafe extern "C" fn osvp_layer(
         if limit >= 0.0 {
             input.set(c"limit", Value::Float(limit));
         }
-        let opt = unsafe { text(analyse_opt) };
-        if let Ok(parsed) = params::parse(opt.as_bytes())
+        let super_text = unsafe { text(super_opt) };
+        let analyse_text = unsafe { text(analyse_opt) };
+        let super_gpu = params::parse(super_text.as_bytes())
+            .ok()
+            .and_then(|v| v.int_at(&["gpu"]))
+            .unwrap_or(1);
+        let analyse_parsed = params::parse(analyse_text.as_bytes()).ok();
+        let use_gpu = analyse_parsed
+            .as_ref()
+            .and_then(|v| v.int_at(&["gpu"]))
+            .unwrap_or(super_gpu)
+            != 0;
+        let mut fields = Vec::new();
+        if !use_gpu {
+            fields.push("gpu:0".to_owned());
+        } else if let Some(parsed) = analyse_parsed
             && let Ok(sel) = parsed.gpu_selection()
-            && let Some(field) = sel.format_opt()
-            && let Ok(layer_opt) = CString::new(format!("{{{field}}}"))
+        {
+            match sel {
+                params::GpuSelection::Explicit(indices) if indices.len() > 1 => {
+                    fields.push(format!("gpuid:[{}]", indices[0]));
+                }
+                other => {
+                    if let Some(field) = other.format_opt() {
+                        fields.push(field);
+                    }
+                }
+            }
+        }
+        if !fields.is_empty()
+            && let Ok(layer_opt) = CString::new(format!("{{{}}}", fields.join(",")))
         {
             input.set(c"opt", Value::Data(layer_opt));
         }

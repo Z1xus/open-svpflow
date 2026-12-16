@@ -24,7 +24,9 @@ enum {
 enum {
     OSVP_GPU_AVAILABLE = 1 << 0,
     OSVP_GPU_COMPILER = 1 << 1,
-    OSVP_GPU_IMAGES = 1 << 2
+    OSVP_GPU_IMAGES = 1 << 2,
+    OSVP_GPU_UUID = 1 << 3,
+    OSVP_GPU_PCI = 1 << 4
 };
 
 typedef struct {
@@ -36,6 +38,8 @@ typedef struct {
     uint32_t flags;
     char name[256];
     char driver[128];
+    uint8_t uuid[16];
+    uint32_t pci[4];
 } osvp_gpu_info_t;
 
 typedef struct {

@@ -83,9 +83,9 @@ pub struct DeviceInfo {
     pub available: bool,
     pub compiler_available: bool,
     pub image_support: bool,
-    uuid: Option<[u8; 16]>,
+    pub uuid: Option<[u8; 16]>,
     luid: Option<([u8; 8], u32)>,
-    pci: Option<[u32; 4]>,
+    pub pci: Option<[u32; 4]>,
 }
 
 impl DeviceInfo {
