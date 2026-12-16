@@ -6,9 +6,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use host::{Frame, Host, Map, Need, Node, Pending, Read, Release, Render, Value};
+use svpflow_core::params;
+use svpflow_host::hardware::{DeviceInfo, deduplicated_ranked};
+use svpflow_host::opencl::OpenCl;
 use svpflow_host::vs3;
 
 const FORMATS: [i32; 6] = [
@@ -19,6 +22,22 @@ const FORMATS: [i32; 6] = [
     vs3::PF_YUV444P16,
     vs3::PF_YUV444P10,
 ];
+
+const GPU_AVAILABLE: u32 = 1 << 0;
+const GPU_COMPILER: u32 = 1 << 1;
+const GPU_IMAGES: u32 = 1 << 2;
+
+#[repr(C)]
+pub struct GpuInfo {
+    size: u32,
+    index: i32,
+    vendor_id: u32,
+    compute_units: u32,
+    unified_memory: i32,
+    flags: u32,
+    name: [c_char; 256],
+    driver: [c_char; 128],
+}
 
 #[repr(C)]
 pub struct VideoInfo {
@@ -63,9 +82,13 @@ fn clip(node: Arc<Node>) -> *mut Clip {
 
 unsafe fn text(value: *const c_char) -> CString {
     if value.is_null() {
+        return c"{}".to_owned();
+    }
+    let text = unsafe { CStr::from_ptr(value) };
+    if text.to_bytes().is_empty() {
         c"{}".to_owned()
     } else {
-        unsafe { CStr::from_ptr(value) }.to_owned()
+        text.to_owned()
     }
 }
 
@@ -86,9 +109,79 @@ pub extern "C" fn osvp_set_threads(count: i32) {
     host::set_threads(usize::try_from(count).unwrap_or(0));
 }
 
+fn copy_cstr<const N: usize>(dst: &mut [c_char; N], text: &str) {
+    dst.fill(0);
+    let limit = N.saturating_sub(1);
+    let mut end = text.len().min(limit);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    for (slot, &byte) in dst.iter_mut().zip(text.as_bytes()[..end].iter()) {
+        #[allow(clippy::cast_possible_wrap)]
+        {
+            *slot = if byte == 0 { b' ' } else { byte } as c_char;
+        }
+    }
+}
+
+fn detected_gpus() -> &'static [DeviceInfo] {
+    static GPUS: OnceLock<Vec<DeviceInfo>> = OnceLock::new();
+    GPUS.get_or_init(|| {
+        let Ok(cl) = (unsafe { OpenCl::load() }) else {
+            return Vec::new();
+        };
+        let all = unsafe { cl.gpu_devices() };
+        deduplicated_ranked(&all).into_iter().cloned().collect()
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn osvp_cl_context() -> *mut c_void {
     svpflow_host::context::any_shared()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osvp_gpu_info(index: i32, out: *mut GpuInfo) -> i32 {
+    let gpus = detected_gpus();
+    if out.is_null() {
+        return i32::try_from(gpus.len()).unwrap_or(0);
+    }
+    let expected = u32::try_from(size_of::<GpuInfo>()).unwrap_or(u32::MAX);
+    let given = unsafe { (*out).size };
+    if given != 0 && given < expected {
+        return 0;
+    }
+    let Some(info) = usize::try_from(index).ok().and_then(|i| gpus.get(i)) else {
+        return 0;
+    };
+    let mut flags = 0;
+    if info.available {
+        flags |= GPU_AVAILABLE;
+    }
+    if info.compiler_available {
+        flags |= GPU_COMPILER;
+    }
+    if info.image_support {
+        flags |= GPU_IMAGES;
+    }
+    let mut result = GpuInfo {
+        size: expected,
+        index: i32::try_from(info.raw_index).unwrap_or(-1),
+        vendor_id: info.vendor_id,
+        compute_units: info.compute_units.unwrap_or(0),
+        unified_memory: match info.unified_memory {
+            Some(false) => 0,
+            Some(true) => 1,
+            None => -1,
+        },
+        flags,
+        name: [0; 256],
+        driver: [0; 128],
+    };
+    copy_cstr(&mut result.name, &info.name);
+    copy_cstr(&mut result.driver, &info.driver);
+    unsafe { *out = result };
+    1
 }
 
 #[unsafe(no_mangle)]
@@ -229,9 +322,10 @@ unsafe extern "C" fn reduce_depth(
     let info = unsafe { &*user.cast::<Node>() }.info();
     let format = unsafe { &*info.format.cast::<vs3::Format>() };
     for (index, plane) in (0..3).enumerate() {
-        let shift = if plane == 0 { 0 } else { format.sub_sampling_w };
-        let width = usize::try_from(info.width >> shift).unwrap_or_default();
-        let height = usize::try_from(info.height >> shift).unwrap_or_default();
+        let shift_w = if plane == 0 { 0 } else { format.sub_sampling_w };
+        let shift_h = if plane == 0 { 0 } else { format.sub_sampling_h };
+        let width = usize::try_from(info.width >> shift_w).unwrap_or_default();
+        let height = usize::try_from(info.height >> shift_h).unwrap_or_default();
         let src = source.read(plane);
         let pitch = source.stride(plane);
         let dst = unsafe { *planes.add(index) };
@@ -270,6 +364,92 @@ fn motion_source(host: &Arc<Host>, source: &Arc<Node>) -> Arc<Node> {
     )
 }
 
+fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
+    loop {
+        while matches!(bytes.get(pos), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            pos += 1;
+        }
+        if bytes.get(pos..pos + 2) == Some(b"//") {
+            pos += 2;
+            while !matches!(bytes.get(pos), None | Some(b'\n' | b'\r')) {
+                pos += 1;
+            }
+        } else if bytes.get(pos..pos + 2) == Some(b"/*") {
+            pos += 2;
+            while bytes.get(pos..pos + 2) != Some(b"*/") {
+                if pos >= bytes.len() {
+                    return pos;
+                }
+                pos += 1;
+            }
+            pos += 2;
+        } else {
+            return pos;
+        }
+    }
+}
+
+fn inject_fields(text: &CString, fields: &[String]) -> CString {
+    if fields.is_empty() {
+        return text.clone();
+    }
+    let bytes = text.as_bytes();
+    let open = skip_ws_and_comments(bytes, 0);
+    let joined = fields.join(",");
+    if bytes.get(open) != Some(&b'{') {
+        return CString::new(format!("{{{joined}}}")).unwrap_or_else(|_| text.clone());
+    }
+    let next = skip_ws_and_comments(bytes, open + 1);
+    let empty = bytes.get(next) == Some(&b'}');
+    let mut out = Vec::with_capacity(bytes.len() + joined.len() + 1);
+    out.extend_from_slice(&bytes[..next]);
+    out.extend_from_slice(joined.as_bytes());
+    if !empty {
+        out.push(b',');
+    }
+    out.extend_from_slice(&bytes[next..]);
+    CString::new(out).unwrap_or_else(|_| text.clone())
+}
+
+fn sync_gpu_options(analyse_text: &CString, smooth_text: &CString) -> (CString, CString) {
+    let Ok(analyse_val) = params::parse(analyse_text.as_bytes()) else {
+        return (analyse_text.clone(), smooth_text.clone());
+    };
+    let Ok(smooth_val) = params::parse(smooth_text.as_bytes()) else {
+        return (analyse_text.clone(), smooth_text.clone());
+    };
+    let mut to_analyse = Vec::new();
+    let mut to_smooth = Vec::new();
+    if !analyse_val.has(&["gpuid"])
+        && let Ok(sel) = smooth_val.gpu_selection()
+        && let Some(field) = sel.format_opt()
+    {
+        to_analyse.push(field);
+    }
+    if !smooth_val.has(&["gpuid"])
+        && let Ok(sel) = analyse_val.gpu_selection()
+        && let Some(field) = sel.format_opt()
+    {
+        to_smooth.push(field);
+    }
+    if !analyse_val.has(&["gpu_stripe"])
+        && smooth_val.has(&["gpu_stripe"])
+        && let Ok(stripe) = smooth_val.gpu_stripe()
+    {
+        to_analyse.push(format!("gpu_stripe:{stripe}"));
+    }
+    if !smooth_val.has(&["gpu_stripe"])
+        && analyse_val.has(&["gpu_stripe"])
+        && let Ok(stripe) = analyse_val.gpu_stripe()
+    {
+        to_smooth.push(format!("gpu_stripe:{stripe}"));
+    }
+    (
+        inject_fields(analyse_text, &to_analyse),
+        inject_fields(smooth_text, &to_smooth),
+    )
+}
+
 unsafe fn vectors(
     host: &Arc<Host>,
     source: &Arc<Node>,
@@ -289,7 +469,8 @@ unsafe fn vectors(
     };
     let clip = |node: &Arc<Node>| Value::Node(Arc::clone(node));
     let super_text = unsafe { text(super_opt) };
-    let analyse_text = unsafe { text(analyse_opt) };
+    let (analyse_text, smooth_text) =
+        sync_gpu_options(&unsafe { text(analyse_opt) }, &unsafe { text(smooth_opt) });
     let motion = motion_source(host, source);
     let analysed = if half {
         call(
@@ -360,7 +541,7 @@ unsafe fn vectors(
         c"vdata",
         Value::Int(found.int(c"data").ok_or_else(missing)?),
     );
-    input.set(c"opt", Value::Data(unsafe { text(smooth_opt) }));
+    input.set(c"opt", Value::Data(smooth_text));
     Ok(input)
 }
 
@@ -518,6 +699,14 @@ pub unsafe extern "C" fn osvp_layer(
         );
         if limit >= 0.0 {
             input.set(c"limit", Value::Float(limit));
+        }
+        let opt = unsafe { text(analyse_opt) };
+        if let Ok(parsed) = params::parse(opt.as_bytes())
+            && let Ok(sel) = parsed.gpu_selection()
+            && let Some(field) = sel.format_opt()
+            && let Ok(layer_opt) = CString::new(format!("{{{field}}}"))
+        {
+            input.set(c"opt", Value::Data(layer_opt));
         }
         Ok(input)
     });

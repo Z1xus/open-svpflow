@@ -162,6 +162,7 @@ name = "svpflow-capi"
 version = "0.1.5"
 dependencies = [
  "libloading",
+ "svpflow-core",
  "svpflow-host",
 ]
 
@@ -177,6 +178,7 @@ name = "svpflow-host"
 version = "0.1.5"
 dependencies = [
  "libloading",
+ "svpflow-core",
 ]
 
 [[package]]

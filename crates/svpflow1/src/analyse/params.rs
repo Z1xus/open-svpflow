@@ -1,5 +1,5 @@
 use super::field::{BlockLayout, Field, SearchSettings, SearchType};
-use crate::params::Value;
+use crate::params::{GpuSelection, Value};
 
 const DEFAULT_LEVEL_FLOOR: i32 = 3;
 
@@ -245,6 +245,10 @@ impl Stage {
 pub(crate) struct AnalyseParams {
     pub(crate) super_params: SuperParams,
     pub(crate) gpu_mode: i32,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) gpu_selection: GpuSelection,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) gpu_stripe: usize,
     pub(crate) exact: bool,
     pub(crate) fast: FastOpts,
     pub(crate) vectors: i32,
@@ -286,6 +290,16 @@ impl AnalyseParams {
         } else {
             sp.gpu
         };
+        let gpu_selection = options
+            .map(Value::gpu_selection)
+            .transpose()
+            .map_err(|e| format!("SVAnalyse: {e}"))?
+            .unwrap_or_default();
+        let gpu_stripe = options
+            .map(Value::gpu_stripe)
+            .transpose()
+            .map_err(|e| format!("SVAnalyse: {e}"))?
+            .unwrap_or(1);
 
         let vectors = int(&["vectors"], 3) as i32;
         if !(1..=3).contains(&vectors) {
@@ -462,6 +476,8 @@ impl AnalyseParams {
         Ok(Self {
             super_params: sp,
             gpu_mode,
+            gpu_selection,
+            gpu_stripe,
             exact: flag(&["exact"], default_exact),
             fast,
             vectors,

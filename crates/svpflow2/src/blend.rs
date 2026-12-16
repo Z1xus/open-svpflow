@@ -278,7 +278,7 @@ impl BlendState {
         {
             return Some(output);
         }
-        let gpu = held.device(&self.inner)?;
+        let gpu = held.pinned_device(&self.inner)?;
         let [(width, height), chroma, _] = sizes;
         let first_src = self
             .inner
@@ -359,6 +359,14 @@ impl BlendState {
         Some([(width, height), chroma, chroma])
     }
 
+    fn center_pair(&self, n: i32) -> i32 {
+        let center = self
+            .plan
+            .center(n)
+            .clamp(0, i64::from(self.plan.frames - 1)) as i32;
+        self.inner.source_frame(center)
+    }
+
     unsafe fn new_output(
         &self,
         n: i32,
@@ -369,14 +377,10 @@ impl BlendState {
         core: vs::Raw,
     ) -> Option<vs::Raw> {
         let info = &self.plan.info;
-        let center = self
-            .plan
-            .center(n)
-            .clamp(0, i64::from(self.plan.frames - 1)) as i32;
         let source = get_node(
             get_frame,
             self.inner.clips.source,
-            self.inner.source_frame(center),
+            self.center_pair(n),
             frame_ctx,
         );
         let output = unsafe { api.new_frame(info.format, info.width, info.height, source, core) };
@@ -750,6 +754,7 @@ unsafe extern "system" fn get_frame(
     };
     match activation_reason {
         vs::AR_INITIAL => {
+            held.pin(&state.inner, state.center_pair(n));
             let mut requested = -1;
             for (frame, _) in state.plan.window(n) {
                 if frame != requested {
@@ -765,6 +770,7 @@ unsafe extern "system" fn get_frame(
             std::ptr::null()
         }
         vs::AR_ALL_FRAMES_READY => {
+            held.pin(&state.inner, state.center_pair(n));
             let window: Vec<i32> = state.plan.window(n).map(|(frame, _)| frame).collect();
             // called again once the dedup vectors are ready
             if !held.more
@@ -778,7 +784,7 @@ unsafe extern "system" fn get_frame(
                 unsafe { *frame_data = Box::into_raw(held).cast() };
                 return std::ptr::null();
             }
-            let gpu = held.device(&state.inner);
+            let gpu = held.pinned_device(&state.inner);
             if let Some(gpu) = gpu {
                 gpu.retry();
             }

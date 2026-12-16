@@ -1,95 +1,369 @@
+use core::cmp::Reverse;
 use core::ffi::c_void;
 
+use svpflow_core::params::GpuSelection;
+
 use crate::opencl::{
-    CL_DEVICE_EXTENSIONS, CL_DEVICE_GLOBAL_MEM_SIZE, CL_DEVICE_HOST_UNIFIED_MEMORY,
-    CL_DEVICE_LOCAL_MEM_SIZE, CL_DEVICE_MAX_COMPUTE_UNITS, CL_DEVICE_MAX_MEM_ALLOC_SIZE,
-    CL_DEVICE_MAX_WORK_GROUP_SIZE, CL_DEVICE_NAME, CL_DEVICE_TYPE_GPU, CL_DEVICE_VENDOR_ID,
-    CL_SUCCESS, ClUint, Handle, OpenCl,
+    CL_DEVICE_AVAILABLE, CL_DEVICE_COMPILER_AVAILABLE, CL_DEVICE_EXTENSIONS,
+    CL_DEVICE_GLOBAL_MEM_SIZE, CL_DEVICE_HOST_UNIFIED_MEMORY, CL_DEVICE_IMAGE_SUPPORT,
+    CL_DEVICE_INTEGRATED_MEMORY_NV, CL_DEVICE_LOCAL_MEM_SIZE, CL_DEVICE_LUID_KHR,
+    CL_DEVICE_LUID_VALID_KHR, CL_DEVICE_MAX_COMPUTE_UNITS, CL_DEVICE_MAX_MEM_ALLOC_SIZE,
+    CL_DEVICE_MAX_WORK_GROUP_SIZE, CL_DEVICE_NAME, CL_DEVICE_NODE_MASK_KHR,
+    CL_DEVICE_PCI_BUS_ID_NV, CL_DEVICE_PCI_BUS_INFO_KHR, CL_DEVICE_PCI_DOMAIN_ID_NV,
+    CL_DEVICE_PCI_SLOT_ID_NV, CL_DEVICE_TOPOLOGY_AMD, CL_DEVICE_TYPE_GPU, CL_DEVICE_UUID_KHR,
+    CL_DEVICE_VENDOR_ID, CL_DRIVER_VERSION, CL_SUCCESS, ClUint, Handle, OpenCl,
 };
 
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::sync::{Mutex, Once, PoisonError};
 
-#[derive(Default)]
-struct Load {
-    active: u32,
-    nanos: u64,
-}
-
-pub struct Devices<T> {
+pub struct DevicePlan<T> {
     pub cards: Box<[T]>,
-    loads: Arc<Mutex<Vec<Load>>>,
+    stripe: usize,
 }
 
-pub struct Assignment {
-    index: usize,
-    timing: Option<(Arc<Mutex<Vec<Load>>>, Instant)>,
-}
-
-impl Drop for Assignment {
-    fn drop(&mut self) {
-        if let Some((loads, start)) = &self.timing {
-            let elapsed = u64::try_from(start.elapsed().as_nanos())
-                .unwrap_or(u64::MAX)
-                .min(u64::MAX / 8);
-            let mut loads = loads.lock().unwrap_or_else(PoisonError::into_inner);
-            let load = &mut loads[self.index];
-            load.active -= 1;
-            load.nanos = if load.nanos == 0 {
-                elapsed
-            } else {
-                (7 * load.nanos + elapsed) / 8
-            };
-        }
-    }
-}
-
-impl<T> Devices<T> {
-    pub fn new(cards: Vec<T>) -> Option<Self> {
+impl<T> DevicePlan<T> {
+    pub fn new(cards: Vec<T>, stripe: usize) -> Option<Self> {
         if cards.is_empty() {
             return None;
         }
-        let loads = (0..cards.len()).map(|_| Load::default()).collect();
         Some(Self {
             cards: cards.into_boxed_slice(),
-            loads: Arc::new(Mutex::new(loads)),
+            stripe: stripe.max(1),
         })
     }
 
-    pub fn assign(&self) -> Assignment {
-        self.assign_if(|_| true).expect("nonempty device list")
+    pub const fn len(&self) -> usize {
+        self.cards.len()
     }
 
-    pub fn assign_if(&self, eligible: impl Fn(&T) -> bool) -> Option<Assignment> {
+    pub const fn is_empty(&self) -> bool {
+        self.cards.is_empty()
+    }
+
+    pub const fn stripe(&self) -> usize {
+        self.stripe
+    }
+
+    pub const fn owner_index(&self, pair: usize) -> usize {
         if self.cards.len() == 1 {
-            return eligible(&self.cards[0]).then_some(Assignment {
-                index: 0,
-                timing: None,
-            });
+            return 0;
         }
-        let mut loads = self.loads.lock().unwrap_or_else(PoisonError::into_inner);
-        let index = (0..loads.len())
-            .filter(|&i| eligible(&self.cards[i]))
-            .min_by_key(|&i| {
-                let load = &loads[i];
-                (
-                    if load.nanos == 0 && load.active > 0 {
-                        u64::MAX
-                    } else {
-                        load.nanos.saturating_mul(1 + u64::from(load.active))
-                    },
-                    load.active,
+        (pair / self.stripe) % self.cards.len()
+    }
+
+    pub fn owner(&self, pair: usize) -> &T {
+        &self.cards[self.owner_index(pair)]
+    }
+
+    pub const fn local_pair(&self, pair: usize) -> usize {
+        if self.cards.len() == 1 {
+            return pair;
+        }
+        let stripe = pair / self.stripe;
+        (stripe / self.cards.len()) * self.stripe + pair % self.stripe
+    }
+
+    pub fn route(&self, pair: usize) -> (usize, &T, usize) {
+        let index = self.owner_index(pair);
+        (index, &self.cards[index], self.local_pair(pair))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceInfo {
+    pub raw_index: usize,
+    device: usize,
+    pub vendor_id: u32,
+    pub vendor: GpuVendor,
+    pub name: String,
+    pub driver: String,
+    pub compute_units: Option<u32>,
+    pub global_mem: u64,
+    pub unified_memory: Option<bool>,
+    pub available: bool,
+    pub compiler_available: bool,
+    pub image_support: bool,
+    uuid: Option<[u8; 16]>,
+    luid: Option<([u8; 8], u32)>,
+    pci: Option<[u32; 4]>,
+}
+
+impl DeviceInfo {
+    pub const fn handle(&self) -> Handle {
+        self.device as Handle
+    }
+
+    pub const fn usable(&self, require_image: bool) -> bool {
+        self.available && self.compiler_available && (!require_image || self.image_support)
+    }
+
+    pub fn same_physical(&self, other: &Self) -> bool {
+        if self.device == other.device {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (self.uuid, other.uuid) {
+            return a == b;
+        }
+        if let (Some(a), Some(b)) = (self.luid, other.luid) {
+            return a == b;
+        }
+        if let (Some(a), Some(b)) = (self.pci, other.pci) {
+            return a == b && self.vendor_id == other.vendor_id;
+        }
+        false
+    }
+
+    const fn cu_class(&self) -> u8 {
+        match self.compute_units {
+            Some(cu) if cu > 2 => 2,
+            None => 1,
+            Some(_) => 0,
+        }
+    }
+
+    const fn memory_class(&self) -> u8 {
+        match self.unified_memory {
+            Some(false) => 2,
+            None => 1,
+            Some(true) => 0,
+        }
+    }
+
+    pub fn rank_key(&self) -> (Reverse<bool>, Reverse<u8>, Reverse<u8>, Reverse<u32>, usize) {
+        (
+            Reverse(self.image_support),
+            Reverse(self.cu_class()),
+            Reverse(self.memory_class()),
+            Reverse(self.compute_units.unwrap_or(0)),
+            self.raw_index,
+        )
+    }
+}
+
+pub fn deduplicated_ranked(devices: &[DeviceInfo]) -> Vec<&DeviceInfo> {
+    let mut ranked: Vec<&DeviceInfo> = devices.iter().collect();
+    ranked.sort_by_key(|d| (!d.usable(true), !d.usable(false), d.rank_key()));
+    let mut unique: Vec<&DeviceInfo> = Vec::with_capacity(ranked.len());
+    for dev in ranked {
+        if !unique.iter().any(|kept| kept.same_physical(dev)) {
+            unique.push(dev);
+        }
+    }
+    unique
+}
+
+fn warn_fallback_once(index: usize) {
+    static WARNED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !warned.contains(&index) {
+        warned.push(index);
+        eprintln!(
+            "open-svpflow: requested gpuid {index} is unavailable, falling back to ranked GPU"
+        );
+    }
+}
+
+fn warn_mixed_multi_gpu(selected: &[&DeviceInfo]) {
+    if selected.len() <= 1 {
+        return;
+    }
+    let first = selected[0];
+    let mixed_vendor = selected.iter().any(|d| d.vendor != first.vendor);
+    let mixed_model = selected.iter().any(|d| {
+        d.vendor != first.vendor
+            || d.name != first.name
+            || d.compute_units != first.compute_units
+            || d.unified_memory != first.unified_memory
+    });
+    if mixed_vendor {
+        static VENDOR_WARN: Once = Once::new();
+        VENDOR_WARN.call_once(|| {
+            eprintln!(
+                "open-svpflow: explicit multi-GPU mixes vendors; output rounding and speed may vary"
+            );
+        });
+    } else if mixed_model {
+        static MODEL_WARN: Once = Once::new();
+        MODEL_WARN.call_once(|| {
+            eprintln!(
+                "open-svpflow: explicit multi-GPU mixes different GPUs; throughput may be unbalanced"
+            );
+        });
+    }
+}
+
+fn validate_explicit<'a>(
+    devices: &'a [DeviceInfo],
+    require_image: bool,
+    indices: &[usize],
+) -> Result<Vec<&'a DeviceInfo>, String> {
+    let mut chosen: Vec<&DeviceInfo> = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        let dev = devices.get(idx).ok_or_else(|| {
+            format!(
+                "gpuid {idx} is out of range ({} OpenCL GPU(s) found)",
+                devices.len()
+            )
+        })?;
+        if !dev.available || !dev.compiler_available {
+            return Err(format!("gpuid {idx} ({}) is unavailable", dev.name));
+        }
+        if require_image && !dev.image_support {
+            return Err(format!(
+                "gpuid {idx} ({}) does not support OpenCL images",
+                dev.name
+            ));
+        }
+        if chosen.iter().any(|prev| prev.same_physical(dev)) {
+            return Err(format!(
+                "gpuid {idx} ({}) duplicates an already selected physical GPU",
+                dev.name
+            ));
+        }
+        chosen.push(dev);
+    }
+    Ok(chosen)
+}
+
+fn matching_physical<'a>(
+    devices: &'a [DeviceInfo],
+    require_image: bool,
+    handles: &[usize],
+) -> Vec<&'a DeviceInfo> {
+    let targets: Vec<&DeviceInfo> = handles
+        .iter()
+        .filter_map(|&h| devices.iter().find(|d| d.handle() as usize == h))
+        .collect();
+    let mut matched: Vec<&DeviceInfo> = devices
+        .iter()
+        .filter(|d| {
+            d.usable(require_image)
+                && (handles.contains(&(d.handle() as usize))
+                    || targets.iter().any(|t| d.same_physical(t)))
+        })
+        .collect();
+    matched.sort_by_key(|d| (!handles.contains(&(d.handle() as usize)), d.rank_key()));
+    matched
+}
+
+pub fn open_single<T>(
+    devices: &[DeviceInfo],
+    require_image: bool,
+    selection: &GpuSelection,
+    coupled: Option<&crate::context::CoupledPlan>,
+    mut open: impl FnMut(&DeviceInfo) -> Option<T>,
+) -> Result<Option<T>, String> {
+    match selection {
+        GpuSelection::Auto | GpuSelection::Prefer(_) => {
+            Ok(
+                open_plan_tracked(devices, require_image, selection, 1, coupled, open)?
+                    .0
+                    .and_then(|plan| plan.cards.into_vec().into_iter().next()),
+            )
+        }
+        GpuSelection::Explicit(indices) => {
+            if indices.len() > 1 {
+                return Err("explicit multi-GPU list is not supported for this filter".into());
+            }
+            let chosen = validate_explicit(devices, require_image, indices)?;
+            let first = chosen[0];
+            let opened = open(first).ok_or_else(|| {
+                format!(
+                    "failed to initialize gpuid {} ({})",
+                    first.raw_index, first.name
                 )
             })?;
-        loads[index].active += 1;
-        Some(Assignment {
-            index,
-            timing: Some((Arc::clone(&self.loads), Instant::now())),
-        })
+            Ok(Some(opened))
+        }
     }
+}
 
-    pub fn get(&self, assignment: &Assignment) -> &T {
-        &self.cards[assignment.index]
+pub fn open_plan<T>(
+    devices: &[DeviceInfo],
+    require_image: bool,
+    selection: &GpuSelection,
+    stripe: usize,
+    coupled: Option<&crate::context::CoupledPlan>,
+    open: impl FnMut(&DeviceInfo) -> Option<T>,
+) -> Result<Option<DevicePlan<T>>, String> {
+    Ok(open_plan_tracked(devices, require_image, selection, stripe, coupled, open)?.0)
+}
+
+pub fn open_plan_tracked<T>(
+    devices: &[DeviceInfo],
+    require_image: bool,
+    selection: &GpuSelection,
+    stripe: usize,
+    coupled: Option<&crate::context::CoupledPlan>,
+    mut open: impl FnMut(&DeviceInfo) -> Option<T>,
+) -> Result<(Option<DevicePlan<T>>, Vec<Handle>), String> {
+    let mut failed = Vec::new();
+    match selection {
+        GpuSelection::Auto => {
+            let candidates = if let Some(coupled) = coupled.filter(|c| !c.active.is_empty()) {
+                matching_physical(devices, require_image, &coupled.active)
+            } else {
+                let mut candidates: Vec<&DeviceInfo> =
+                    devices.iter().filter(|d| d.usable(require_image)).collect();
+                candidates.sort_by_key(|d| d.rank_key());
+                candidates
+            };
+            for dev in candidates {
+                if let Some(opened) = open(dev) {
+                    return Ok((DevicePlan::new(vec![opened], stripe), failed));
+                }
+                failed.push(dev.handle());
+            }
+            Ok((None, failed))
+        }
+        GpuSelection::Prefer(preferred) => {
+            let pref_dev = devices.get(*preferred).filter(|d| {
+                d.usable(require_image)
+                    && !coupled.is_some_and(|c| c.failed.contains(&(d.handle() as usize)))
+            });
+            if let Some(dev) = pref_dev {
+                if let Some(opened) = open(dev) {
+                    return Ok((DevicePlan::new(vec![opened], stripe), failed));
+                }
+                failed.push(dev.handle());
+            }
+            warn_fallback_once(*preferred);
+            let candidates = if let Some(coupled) = coupled.filter(|c| !c.active.is_empty()) {
+                matching_physical(devices, require_image, &coupled.active)
+                    .into_iter()
+                    .filter(|d| d.raw_index != *preferred)
+                    .collect()
+            } else {
+                let mut candidates: Vec<&DeviceInfo> = devices
+                    .iter()
+                    .filter(|d| d.raw_index != *preferred && d.usable(require_image))
+                    .collect();
+                candidates.sort_by_key(|d| d.rank_key());
+                candidates
+            };
+            for dev in candidates {
+                if let Some(opened) = open(dev) {
+                    return Ok((DevicePlan::new(vec![opened], stripe), failed));
+                }
+                failed.push(dev.handle());
+            }
+            Ok((None, failed))
+        }
+        GpuSelection::Explicit(indices) => {
+            let chosen = validate_explicit(devices, require_image, indices)?;
+            warn_mixed_multi_gpu(&chosen);
+            let mut cards = Vec::with_capacity(chosen.len());
+            for dev in chosen {
+                let opened = open(dev).ok_or_else(|| {
+                    format!(
+                        "failed to initialize gpuid {} ({})",
+                        dev.raw_index, dev.name
+                    )
+                })?;
+                cards.push(opened);
+            }
+            Ok((DevicePlan::new(cards, stripe), failed))
+        }
     }
 }
 
@@ -134,7 +408,7 @@ impl Default for GpuProfile {
 }
 
 impl OpenCl {
-    pub unsafe fn gpu_devices(&self, preferred: Option<usize>) -> Vec<Handle> {
+    pub unsafe fn gpu_devices(&self) -> Vec<DeviceInfo> {
         let mut count = 0;
         if unsafe { (self.GetPlatformIDs)(0, std::ptr::null_mut(), &raw mut count) } != CL_SUCCESS
             || count == 0
@@ -157,17 +431,137 @@ impl OpenCl {
             }
             let mut ids = vec![std::ptr::null_mut(); count as usize];
             if query(count, ids.as_mut_ptr(), &raw mut count) == CL_SUCCESS {
-                devices.extend(ids.into_iter().filter(|id| !id.is_null()));
+                for id in ids.into_iter().filter(|id| !id.is_null()) {
+                    let raw_index = devices.len();
+                    devices.push(unsafe { probe_device_info(self, id, raw_index) });
+                }
             }
         }
-        if let Some(index) = preferred.filter(|&index| index < devices.len()) {
-            devices[..=index].rotate_right(1);
-        } else if devices.len() > 1 {
-            devices.sort_by_key(|&id| unsafe {
-                device_u32(self, id, CL_DEVICE_HOST_UNIFIED_MEMORY).unwrap_or(1)
-            });
-        }
         devices
+    }
+}
+
+fn classify_vendor(vendor_id: u32, name: &str) -> GpuVendor {
+    match vendor_id {
+        0x10DE => GpuVendor::Nvidia,
+        0x1002 => GpuVendor::Amd,
+        0x8086 => GpuVendor::Intel,
+        0x0102_7F00 => GpuVendor::Apple,
+        _ if name.contains("Apple") => GpuVendor::Apple,
+        _ if name.contains("NVIDIA") || name.contains("GeForce") || name.contains("Quadro") => {
+            GpuVendor::Nvidia
+        }
+        _ if name.contains("AMD") || name.contains("Radeon") => GpuVendor::Amd,
+        _ if name.contains("Intel") => GpuVendor::Intel,
+        _ => GpuVendor::Other,
+    }
+}
+
+fn has_ext(extensions: &str, name: &str) -> bool {
+    extensions.split_whitespace().any(|e| e == name)
+}
+
+unsafe fn query_unified_memory(
+    cl: &OpenCl,
+    device: Handle,
+    vendor: GpuVendor,
+    extensions: &str,
+) -> Option<bool> {
+    if vendor == GpuVendor::Apple {
+        return Some(true);
+    }
+    if has_ext(extensions, "cl_nv_device_attribute_query")
+        && let Some(val) = unsafe { device_u32(cl, device, CL_DEVICE_INTEGRATED_MEMORY_NV) }
+    {
+        return Some(val != 0);
+    }
+    unsafe { device_u32(cl, device, CL_DEVICE_HOST_UNIFIED_MEMORY) }.map(|val| val != 0)
+}
+
+unsafe fn query_pci(cl: &OpenCl, device: Handle, extensions: &str) -> Option<[u32; 4]> {
+    if has_ext(extensions, "cl_khr_pci_bus_info")
+        && let Some(info) =
+            unsafe { device_bytes::<[u32; 4]>(cl, device, CL_DEVICE_PCI_BUS_INFO_KHR) }
+    {
+        return Some(info);
+    }
+    if has_ext(extensions, "cl_nv_device_attribute_query")
+        && let (Some(bus), Some(slot)) = (
+            unsafe { device_u32(cl, device, CL_DEVICE_PCI_BUS_ID_NV) },
+            unsafe { device_u32(cl, device, CL_DEVICE_PCI_SLOT_ID_NV) },
+        )
+    {
+        let domain = unsafe { device_u32(cl, device, CL_DEVICE_PCI_DOMAIN_ID_NV) }.unwrap_or(0);
+        return Some([domain, bus, slot >> 3, slot & 7]);
+    }
+    if has_ext(extensions, "cl_amd_device_attribute_query") {
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct AmdTopology {
+            kind: u32,
+            unused: [u8; 17],
+            bus: u8,
+            device: u8,
+            function: u8,
+        }
+        if let Some(topo) =
+            unsafe { device_bytes::<AmdTopology>(cl, device, CL_DEVICE_TOPOLOGY_AMD) }
+            && topo.kind == 1
+        {
+            return Some([
+                0,
+                u32::from(topo.bus),
+                u32::from(topo.device),
+                u32::from(topo.function),
+            ]);
+        }
+    }
+    None
+}
+
+unsafe fn probe_device_info(cl: &OpenCl, device: Handle, raw_index: usize) -> DeviceInfo {
+    let vendor_id = unsafe { device_u32(cl, device, CL_DEVICE_VENDOR_ID) }.unwrap_or(0);
+    let name = unsafe { device_string(cl, device, CL_DEVICE_NAME) };
+    let driver = unsafe { device_string(cl, device, CL_DRIVER_VERSION) };
+    let extensions = unsafe { device_string(cl, device, CL_DEVICE_EXTENSIONS) };
+    let vendor = classify_vendor(vendor_id, &name);
+    let compute_units = unsafe { device_u32(cl, device, CL_DEVICE_MAX_COMPUTE_UNITS) };
+    let global_mem = unsafe { device_u64(cl, device, CL_DEVICE_GLOBAL_MEM_SIZE) }.unwrap_or(0);
+    let unified_memory = unsafe { query_unified_memory(cl, device, vendor, &extensions) };
+    let available = unsafe { device_u32(cl, device, CL_DEVICE_AVAILABLE) }.is_none_or(|v| v != 0);
+    let compiler_available =
+        unsafe { device_u32(cl, device, CL_DEVICE_COMPILER_AVAILABLE) }.is_none_or(|v| v != 0);
+    let image_support =
+        unsafe { device_u32(cl, device, CL_DEVICE_IMAGE_SUPPORT) }.is_some_and(|v| v != 0);
+    let uuid = has_ext(&extensions, "cl_khr_device_uuid")
+        .then(|| unsafe { device_bytes::<[u8; 16]>(cl, device, CL_DEVICE_UUID_KHR) })
+        .flatten()
+        .filter(|id| id.iter().any(|&b| b != 0));
+    let luid = (has_ext(&extensions, "cl_khr_device_uuid")
+        && unsafe { device_u32(cl, device, CL_DEVICE_LUID_VALID_KHR) } == Some(1))
+    .then(|| {
+        let id = unsafe { device_bytes::<[u8; 8]>(cl, device, CL_DEVICE_LUID_KHR) }?;
+        let mask = unsafe { device_u32(cl, device, CL_DEVICE_NODE_MASK_KHR) }?;
+        (id.iter().any(|&b| b != 0) && mask != 0).then_some((id, mask))
+    })
+    .flatten();
+    let pci = unsafe { query_pci(cl, device, &extensions) };
+    DeviceInfo {
+        raw_index,
+        device: device as usize,
+        vendor_id,
+        vendor,
+        name,
+        driver,
+        compute_units,
+        global_mem,
+        unified_memory,
+        available,
+        compiler_available,
+        image_support,
+        uuid,
+        luid,
+        pci,
     }
 }
 
@@ -176,19 +570,7 @@ impl GpuProfile {
         let vendor_id = unsafe { device_u32(cl, device, CL_DEVICE_VENDOR_ID) }.unwrap_or(0);
         let name = unsafe { device_string(cl, device, CL_DEVICE_NAME) };
         let extensions = unsafe { device_string(cl, device, CL_DEVICE_EXTENSIONS) };
-        let vendor = match vendor_id {
-            0x10DE => GpuVendor::Nvidia,
-            0x1002 => GpuVendor::Amd,
-            0x8086 => GpuVendor::Intel,
-            0x0102_7F00 => GpuVendor::Apple,
-            _ if name.contains("Apple") => GpuVendor::Apple,
-            _ if name.contains("NVIDIA") || name.contains("GeForce") || name.contains("Quadro") => {
-                GpuVendor::Nvidia
-            }
-            _ if name.contains("AMD") || name.contains("Radeon") => GpuVendor::Amd,
-            _ if name.contains("Intel") => GpuVendor::Intel,
-            _ => GpuVendor::Other,
-        };
+        let vendor = classify_vendor(vendor_id, &name);
         let compute_units = unsafe { device_u32(cl, device, CL_DEVICE_MAX_COMPUTE_UNITS) }
             .map_or(8, |v| (v as usize).max(1));
         let global_mem = unsafe { device_u64(cl, device, CL_DEVICE_GLOBAL_MEM_SIZE) }
@@ -203,8 +585,8 @@ impl GpuProfile {
         let max_work_group = unsafe { device_usize(cl, device, CL_DEVICE_MAX_WORK_GROUP_SIZE) }
             .unwrap_or(256)
             .max(1);
-        let unified_memory = vendor == GpuVendor::Apple
-            || unsafe { device_u32(cl, device, CL_DEVICE_HOST_UNIFIED_MEMORY) }.unwrap_or(0) != 0;
+        let unified_memory =
+            unsafe { query_unified_memory(cl, device, vendor, &extensions) }.unwrap_or(false);
         let has_fp16 = extensions.contains("cl_khr_fp16");
         let has_subgroups =
             extensions.contains("cl_khr_subgroups") || extensions.contains("cl_intel_subgroups");
@@ -268,7 +650,12 @@ impl GpuProfile {
         !self.unified_memory
     }
 
-    pub fn workgroup_2d(&self, width: usize, height: usize, preferred_multiple: usize) -> [usize; 2] {
+    pub fn workgroup_2d(
+        &self,
+        width: usize,
+        height: usize,
+        preferred_multiple: usize,
+    ) -> [usize; 2] {
         let warp = if preferred_multiple >= 8 && preferred_multiple.is_power_of_two() {
             preferred_multiple.min(64)
         } else {
@@ -371,6 +758,21 @@ pub fn total_ram_bytes() -> usize {
         }
     }
     8usize << 30
+}
+
+unsafe fn device_bytes<T: Copy + Default>(cl: &OpenCl, device: Handle, param: ClUint) -> Option<T> {
+    let mut val = T::default();
+    let mut actual = 0usize;
+    let rc = unsafe {
+        (cl.GetDeviceInfo)(
+            device,
+            param,
+            size_of::<T>(),
+            (&raw mut val).cast(),
+            &raw mut actual,
+        )
+    };
+    (rc == CL_SUCCESS && actual == size_of::<T>()).then_some(val)
 }
 
 unsafe fn device_u32(cl: &OpenCl, device: Handle, param: ClUint) -> Option<u32> {

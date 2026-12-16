@@ -3,10 +3,11 @@ use core::ffi::{CStr, c_void};
 use std::ffi::CString;
 use std::sync::{Mutex, OnceLock};
 
+use svpflow_core::params::GpuSelection;
 use svpflow_host::context::{
     SharedSource, plane_fingerprint, publish_source, purge_sources, unpublish_mems,
 };
-use svpflow_host::hardware::{Devices, GpuProfile, GpuVendor};
+use svpflow_host::hardware::{DeviceInfo, DevicePlan, GpuProfile, GpuVendor, open_plan_tracked};
 use svpflow_host::opencl::{
     CL_DEVICE_EXTENSIONS, CL_FALSE, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, CL_MAP_READ,
     CL_MEM_ALLOC_HOST_PTR, CL_MEM_READ_WRITE, CL_SUCCESS, CL_TRUE, ClInt, ClUint, FnKernelInfo,
@@ -352,7 +353,7 @@ struct Uploaded {
 #[derive(Default)]
 struct Cache {
     recent: std::collections::VecDeque<std::sync::Arc<CachedFrame>>,
-    live: Vec<std::sync::Weak<CachedFrame>>,
+    live: Vec<((usize, i32), std::sync::Weak<CachedFrame>)>,
 }
 
 impl Cache {
@@ -364,37 +365,48 @@ impl Cache {
             .or_else(|| {
                 self.live
                     .iter()
-                    .filter_map(std::sync::Weak::upgrade)
-                    .find(|e| e.key == key)
+                    .find_map(|(k, w)| (*k == key).then(|| w.upgrade()).flatten())
             })
     }
 
-    fn remove(&mut self, key: (usize, i32)) {
-        self.recent.retain(|e| e.key != key);
-        self.live
-            .retain(|e| e.upgrade().is_some_and(|e| e.key != key));
+    fn remove(&mut self, key: (usize, i32), dropped: &mut Vec<std::sync::Arc<CachedFrame>>) {
+        let mut i = 0;
+        while i < self.recent.len() {
+            if self.recent[i].key == key {
+                if let Some(entry) = self.recent.remove(i) {
+                    dropped.push(entry);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        self.live.retain(|(k, w)| *k != key && w.strong_count() > 0);
     }
 }
 
 struct CachedFrame {
     key: (usize, i32),
     uses: std::sync::atomic::AtomicU32,
-    gpu: *const RefineGpu,
+    gpu: &'static RefineGpu,
     state: Mutex<Option<Uploaded>>,
 }
 
-unsafe impl Send for CachedFrame {}
-unsafe impl Sync for CachedFrame {}
-
 impl Drop for CachedFrame {
     fn drop(&mut self) {
-        let gpu = unsafe { &*self.gpu };
+        let gpu = self.gpu;
         if let Ok(Some(uploaded)) = self.state.get_mut().map(Option::take) {
-            unsafe {
-                (gpu.cl.WaitForEvents)(1, (&raw const uploaded.event).cast::<Handle>());
-                (gpu.cl.ReleaseEvent)(uploaded.event as Handle);
-            }
-            let reusable = unsafe { unpublish_mems(&gpu.cl.core, uploaded.mems) };
+            let producer_ok = if uploaded.event != 0 {
+                unsafe {
+                    let status =
+                        (gpu.cl.WaitForEvents)(1, (&raw const uploaded.event).cast::<Handle>());
+                    (gpu.cl.ReleaseEvent)(uploaded.event as Handle);
+                    status == CL_SUCCESS
+                }
+            } else {
+                true
+            };
+            let unpub_ok = unsafe { unpublish_mems(&gpu.cl.core, uploaded.mems) };
+            let reusable = producer_ok && unpub_ok;
             let mut pool = gpu.pool.lock().ok();
             let mut pooled_bytes: usize = pool
                 .as_ref()
@@ -421,6 +433,7 @@ impl Drop for CachedFrame {
 
 pub(crate) struct Planes<'a> {
     pub(crate) data: [&'a [u8]; 3],
+    pub(crate) source_ptr: usize,
     pub(crate) pitch: [usize; 3],
     pub(crate) base: [usize; 3],
     pub(crate) width: [usize; 3],
@@ -433,47 +446,110 @@ pub(crate) struct Planes<'a> {
     pub(crate) uses: u32,
 }
 
-static GPU: OnceLock<Option<Devices<RefineGpu>>> = OnceLock::new();
+struct DeviceSlot {
+    info: DeviceInfo,
+    gpu: OnceLock<Option<RefineGpu>>,
+}
 
-pub(crate) fn refine_gpu() -> Option<&'static Devices<RefineGpu>> {
-    GPU.get_or_init(|| unsafe { RefineGpu::new() }).as_ref()
+struct Registry {
+    cl: std::sync::Arc<OpenCl>,
+    slots: Box<[DeviceSlot]>,
+}
+
+static GPU: OnceLock<Option<Registry>> = OnceLock::new();
+
+fn registry() -> Option<&'static Registry> {
+    GPU.get_or_init(|| {
+        let cl = std::sync::Arc::new(unsafe { OpenCl::load().ok()? });
+        let slots = unsafe { cl.core.gpu_devices() }
+            .into_iter()
+            .map(|info| DeviceSlot {
+                info,
+                gpu: OnceLock::new(),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Some(Registry { cl, slots })
+    })
+    .as_ref()
+}
+
+pub(crate) fn open_gpu(
+    selection: &GpuSelection,
+    stripe: usize,
+) -> Result<(Option<DevicePlan<&'static RefineGpu>>, Vec<Handle>), String> {
+    let Some(reg) = registry() else {
+        return if selection.is_explicit() {
+            Err("OpenCL is not available".into())
+        } else {
+            Ok((None, Vec::new()))
+        };
+    };
+    let infos: Vec<DeviceInfo> = reg.slots.iter().map(|s| s.info.clone()).collect();
+    open_plan_tracked(&infos, false, selection, stripe, None, |info| {
+        reg.slots[info.raw_index]
+            .gpu
+            .get_or_init(|| unsafe {
+                RefineGpu::open_device(std::sync::Arc::clone(&reg.cl), info.handle())
+            })
+            .as_ref()
+    })
 }
 
 pub(crate) fn trim() {
     purge_sources();
-    for gpu in GPU
-        .get()
-        .and_then(Option::as_ref)
-        .into_iter()
-        .flat_map(|g| &g.cards)
+    let Some(reg) = GPU.get().and_then(Option::as_ref) else {
+        return;
+    };
+    for gpu in reg
+        .slots
+        .iter()
+        .filter_map(|slot| slot.gpu.get().and_then(Option::as_ref))
     {
-        let Ok(mut pool) = gpu.pool.lock() else {
-            continue;
+        let mems: Vec<usize> = match gpu.pool.lock() {
+            Ok(mut pool) => pool.drain(..).map(|(mem, _)| mem).collect(),
+            Err(_) => continue,
         };
-        for (mem, _) in pool.drain(..) {
+        for mem in mems {
             unsafe { (gpu.cl.ReleaseMemObject)(mem as Handle) };
         }
     }
 }
 
 pub(crate) fn purge(id: usize) {
-    for gpu in GPU
-        .get()
-        .and_then(Option::as_ref)
-        .into_iter()
-        .flat_map(|g| &g.cards)
+    let Some(reg) = GPU.get().and_then(Option::as_ref) else {
+        return;
+    };
+    for gpu in reg
+        .slots
+        .iter()
+        .filter_map(|slot| slot.gpu.get().and_then(Option::as_ref))
     {
-        let Ok(mut cache) = gpu.cache.lock() else {
-            continue;
-        };
-        cache.recent.retain(|e| e.key.0 != id);
-        cache
-            .live
-            .retain(|e| e.upgrade().is_some_and(|e| e.key.0 != id));
+        let mut dropped = Vec::new();
+        if let Ok(mut cache) = gpu.cache.lock() {
+            let mut i = 0;
+            while i < cache.recent.len() {
+                if cache.recent[i].key.0 == id {
+                    if let Some(entry) = cache.recent.remove(i) {
+                        dropped.push(entry);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            cache
+                .live
+                .retain(|(k, w)| k.0 != id && w.strong_count() > 0);
+        }
+        drop(dropped);
     }
 }
 
 impl RefineGpu {
+    pub(crate) const fn device_handle(&self) -> Handle {
+        self.device as Handle
+    }
+
     fn device_limit(&self, param: ClUint) -> usize {
         let mut value = 0u64;
         let status = unsafe {
@@ -492,12 +568,15 @@ impl RefineGpu {
         }
     }
 
-    unsafe fn new() -> Option<Devices<Self>> {
-        let cl = std::sync::Arc::new(unsafe { OpenCl::load().ok()? });
-        let mut cards = Vec::new();
-        for device in unsafe { cl.gpu_devices(None) } {
-            let mut err = 0;
-            let context = svpflow_host::context::shared(device, || {
+    unsafe fn open_device(cl: std::sync::Arc<OpenCl>, device: Handle) -> Option<Self> {
+        let profile = unsafe { GpuProfile::probe(&cl.core, device) };
+        let caps = unsafe { SearchCaps::probe(&cl.core, device, profile) };
+        let unit_count = profile.analyse_units(svpflow_core::threads::workers());
+        let pool_budget = profile.pool_budget_bytes();
+        let (context, units) = svpflow_host::context::shared_try(
+            device,
+            || {
+                let mut err = 0;
                 let context = unsafe {
                     (cl.CreateContext)(
                         std::ptr::null(),
@@ -513,50 +592,46 @@ impl RefineGpu {
                 } else {
                     std::ptr::null_mut()
                 }
-            });
-            if context.is_null() {
-                continue;
-            }
-            let profile = unsafe { GpuProfile::probe(&cl.core, device) };
-            let caps = unsafe { SearchCaps::probe(&cl.core, device, profile) };
-            let unit_count = profile.analyse_units(svpflow_core::threads::workers());
-            let pool_budget = profile.pool_budget_bytes();
-            let mut units = Vec::with_capacity(unit_count);
-            for _ in 0..unit_count {
-                let queue = unsafe { (cl.CreateCommandQueue)(context, device, 0, &raw mut err) };
-                if err == CL_SUCCESS && !queue.is_null() {
-                    units.push(Mutex::new(Unit {
-                        queue: queue as usize,
-                        ..Unit::default()
-                    }));
+            },
+            |context| {
+                unsafe { (cl.core.ReleaseContext)(context) };
+            },
+            |context| {
+                let mut err = 0;
+                let mut units = Vec::with_capacity(unit_count);
+                for _ in 0..unit_count {
+                    let queue =
+                        unsafe { (cl.CreateCommandQueue)(context, device, 0, &raw mut err) };
+                    if err == CL_SUCCESS && !queue.is_null() {
+                        units.push(Mutex::new(Unit {
+                            queue: queue as usize,
+                            ..Unit::default()
+                        }));
+                    }
                 }
-            }
-            if units.is_empty() {
-                continue;
-            }
-            let card = Self {
-                cl: std::sync::Arc::clone(&cl),
-                context: context as usize,
-                device: device as usize,
-                caps,
-                pool_budget,
-                programs: Mutex::new(Vec::new()),
-                search_programs: Mutex::new(Vec::new()),
-                cache: Mutex::new(Cache::default()),
-                expand: OnceLock::new(),
-                chain: OnceLock::new(),
-                pool: Mutex::new(Vec::new()),
-                admission: Mutex::new(Admission {
-                    free: units.len(),
-                    waiting: Vec::new(),
-                    ticket: 0,
-                }),
-                admitted: std::sync::Condvar::new(),
-                units,
-            };
-            cards.push(card);
-        }
-        Devices::new(cards)
+                (!units.is_empty()).then_some((context, units))
+            },
+        )?;
+        Some(Self {
+            cl,
+            context: context as usize,
+            device: device as usize,
+            caps,
+            pool_budget,
+            programs: Mutex::new(Vec::new()),
+            search_programs: Mutex::new(Vec::new()),
+            cache: Mutex::new(Cache::default()),
+            expand: OnceLock::new(),
+            chain: OnceLock::new(),
+            pool: Mutex::new(Vec::new()),
+            admission: Mutex::new(Admission {
+                free: units.len(),
+                waiting: Vec::new(),
+                ticket: 0,
+            }),
+            admitted: std::sync::Condvar::new(),
+            units,
+        })
     }
 
     fn expand_program(&self) -> Option<usize> {
@@ -771,7 +846,7 @@ impl RefineGpu {
         Some(program as usize)
     }
 
-    pub(crate) fn session<'p>(&self, order: i32) -> Session<'_, 'p> {
+    pub(crate) fn session<'p>(&'static self, order: i32) -> Session<'static, 'p> {
         Session {
             gpu: self,
             order,
@@ -945,7 +1020,7 @@ impl std::ops::DerefMut for Lease<'_> {
 }
 
 pub(crate) struct Session<'g, 'p> {
-    gpu: &'g RefineGpu,
+    gpu: &'static RefineGpu,
     order: i32,
     unit: Lease<'g>,
     frames: [Option<SessionFrame>; 2],
@@ -1195,18 +1270,21 @@ impl Session<'_, '_> {
             };
             let guard: std::sync::MutexGuard<'static, Option<Uploaded>> =
                 unsafe { std::mem::transmute(guard) };
-            cache.live.retain(|e| e.strong_count() > 0);
-            cache.live.push(std::sync::Arc::downgrade(&entry));
+            cache.live.retain(|(_, w)| w.strong_count() > 0);
+            cache.live.push((key, std::sync::Arc::downgrade(&entry)));
             cache.recent.push_back(entry.clone());
-            if cache.recent.len() > 2 * gpu.units.len() {
-                cache.recent.pop_front();
-            }
+            let evicted = (cache.recent.len() > 2 * gpu.units.len())
+                .then(|| cache.recent.pop_front())
+                .flatten();
+            drop(cache);
+            drop(evicted);
             (entry, guard)
         };
         let mut guard = guard;
         let uploaded = unsafe { self.upload_planes(planes) };
         let uploaded = uploaded.and_then(|mut u| match planes.pyramid {
             Some(pyramid) if !unsafe { self.build_levels(&mut u, pyramid) } => {
+                unsafe { (self.gpu.cl.Finish)(self.unit.queue as Handle) };
                 for m in u.mems {
                     unsafe { (self.gpu.cl.ReleaseMemObject)(m as Handle) };
                 }
@@ -1217,6 +1295,9 @@ impl Session<'_, '_> {
             }
             _ => Some(u),
         });
+        if let Some(ref u) = uploaded {
+            unsafe { self.publish_uploaded(planes, u) };
+        }
         let result = uploaded.as_ref().map(|u| (u.mems, u.frame, u.event));
         *guard = uploaded;
         drop(guard);
@@ -1229,10 +1310,53 @@ impl Session<'_, '_> {
             });
             return true;
         }
+        let mut dropped = Vec::new();
         if let Ok(mut cache) = gpu.cache.lock() {
-            cache.remove(key);
+            cache.remove(key, &mut dropped);
         }
+        drop(dropped);
         false
+    }
+
+    unsafe fn publish_uploaded(&self, planes: &Planes<'_>, uploaded: &Uploaded) {
+        let expanded = planes.expand && planes.pel == 2;
+        if !(planes.lean
+            && planes.base == [0, 0, 0]
+            && (planes.pel == 1 || expanded)
+            && planes.width[0] > 0
+            && planes.height[0] > 0
+            && planes.width[1] > 0
+            && planes.height[1] > 0
+            && planes.width[1] == planes.width[2]
+            && planes.height[1] == planes.height[2])
+        {
+            return;
+        }
+        unsafe { (self.gpu.cl.Flush)(self.unit.queue as Handle) };
+        let h0 = planes.height[0] as usize;
+        let h1 = planes.height[1] as usize;
+        let hash = plane_fingerprint([
+            (planes.data[0], planes.pitch[0], planes.width[0], h0),
+            (planes.data[1], planes.pitch[1], planes.width[1], h1),
+            (planes.data[2], planes.pitch[2], planes.width[2], h1),
+        ]);
+        unsafe {
+            publish_source(
+                &self.gpu.cl.core,
+                self.gpu.context as Handle,
+                hash,
+                SharedSource {
+                    y_ptr: planes.source_ptr,
+                    mems: uploaded.mems.map(|m| m as Handle),
+                    pitches: planes.pitch,
+                    width: planes.width[0],
+                    height: h0,
+                    chroma_width: planes.width[1],
+                    chroma_height: h1,
+                    event: uploaded.event as Handle,
+                },
+            );
+        }
     }
 
     unsafe fn upload_planes(&mut self, planes: &Planes<'_>) -> Option<Uploaded> {
@@ -1378,42 +1502,6 @@ impl Session<'_, '_> {
                     unsafe { (cl.ReleaseMemObject)(m as Handle) };
                 }
                 return None;
-            }
-        }
-        if planes.lean
-            && planes.base == [0, 0, 0]
-            && (planes.pel == 1 || expand.is_some())
-            && planes.width[0] > 0
-            && planes.height[0] > 0
-            && planes.width[1] > 0
-            && planes.height[1] > 0
-            && planes.width[1] == planes.width[2]
-            && planes.height[1] == planes.height[2]
-        {
-            unsafe { (cl.Flush)(self.unit.queue as Handle) };
-            let h0 = planes.height[0] as usize;
-            let h1 = planes.height[1] as usize;
-            let hash = plane_fingerprint([
-                (planes.data[0], planes.pitch[0], planes.width[0], h0),
-                (planes.data[1], planes.pitch[1], planes.width[1], h1),
-                (planes.data[2], planes.pitch[2], planes.width[2], h1),
-            ]);
-            unsafe {
-                publish_source(
-                    &cl.core,
-                    self.gpu.context as Handle,
-                    hash,
-                    SharedSource {
-                        y_ptr: planes.data[0].as_ptr() as usize,
-                        mems: mems.map(|m| m as Handle),
-                        pitches: planes.pitch,
-                        width: planes.width[0],
-                        height: h0,
-                        chroma_width: planes.width[1],
-                        chroma_height: h1,
-                        event,
-                    },
-                );
             }
         }
         Some(Uploaded {
@@ -1939,6 +2027,7 @@ impl Drop for Session<'_, '_> {
         if self.unit.0.is_some() {
             unsafe { (self.gpu.cl.Finish)(self.unit.queue as Handle) };
         }
+        let mut dropped = Vec::new();
         if let Ok(mut cache) = self.gpu.cache.lock() {
             for SessionFrame { entry, .. } in self.frames.iter().flatten() {
                 let last = entry.uses.fetch_update(
@@ -1947,10 +2036,20 @@ impl Drop for Session<'_, '_> {
                     |uses| uses.checked_sub(1),
                 );
                 if last == Ok(1) {
-                    cache.recent.retain(|e| !std::sync::Arc::ptr_eq(e, entry));
+                    let mut i = 0;
+                    while i < cache.recent.len() {
+                        if std::sync::Arc::ptr_eq(&cache.recent[i], entry) {
+                            if let Some(removed) = cache.recent.remove(i) {
+                                dropped.push(removed);
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
                 }
             }
         }
+        drop(dropped);
     }
 }
 

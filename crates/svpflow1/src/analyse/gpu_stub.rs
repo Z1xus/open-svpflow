@@ -9,6 +9,7 @@ pub(crate) struct Session<'g, 'p>(std::marker::PhantomData<(&'g (), &'p ())>);
 
 pub(crate) struct Planes<'a> {
     pub(crate) data: [&'a [u8]; 3],
+    pub(crate) source_ptr: usize,
     pub(crate) pitch: [usize; 3],
     pub(crate) base: [usize; 3],
     pub(crate) width: [usize; 3],
@@ -28,7 +29,7 @@ pub(crate) fn refine_gpu() -> Option<&'static RefineGpu> {
 pub(crate) fn purge(_: usize) {}
 
 impl RefineGpu {
-    pub(crate) fn session<'p>(&self, _: i32) -> Session<'_, 'p> {
+    pub(crate) fn session<'p>(&'static self, _: i32) -> Session<'static, 'p> {
         Session(std::marker::PhantomData)
     }
 }

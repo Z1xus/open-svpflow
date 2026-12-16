@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 libloading = "0.9.1"
+svpflow-core = { path = "../svpflow-core" }
 svpflow-host = { path = "../svpflow-host" }
 
 [lints.clippy]

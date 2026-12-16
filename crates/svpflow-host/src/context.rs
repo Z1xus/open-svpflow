@@ -1,4 +1,4 @@
-use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 use crate::opencl::{CL_SUCCESS, FnRelease, Handle, OpenCl};
 
@@ -14,6 +14,10 @@ type HasPtr = unsafe extern "C" fn(Handle, usize) -> i32;
 type LookupAny = unsafe extern "C" fn() -> Handle;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 type CpuActive = unsafe extern "C" fn() -> usize;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+type LookupPlan = unsafe extern "C" fn(usize, *mut CoupledDevice, usize) -> usize;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+type HasSources = unsafe extern "C" fn() -> i32;
 
 #[cfg(target_os = "linux")]
 const SIBLINGS: [&str; 2] = ["libsvpflow1_vs.so", "libsvpflow2_vs.so"];
@@ -22,7 +26,26 @@ const SIBLINGS: [&str; 2] = ["libsvpflow1_vs.dylib", "libsvpflow2_vs.dylib"];
 #[cfg(target_os = "windows")]
 const SIBLINGS: [&str; 2] = ["svpflow1_vs.dll", "svpflow2_vs.dll"];
 
+struct StoredPlan {
+    tag: usize,
+    entries: Vec<(usize, u8)>,
+}
+
 static OWN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static PLANS: Mutex<Vec<StoredPlan>> = Mutex::new(Vec::new());
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CoupledDevice {
+    pub device: Handle,
+    pub failed: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CoupledPlan {
+    pub active: Vec<usize>,
+    pub failed: Vec<usize>,
+}
 
 const HANDOFF_CAP: usize = 24;
 
@@ -67,6 +90,7 @@ struct StoredSource {
     event: usize,
     readers: usize,
     consumers: Vec<usize>,
+    tainted: bool,
     retain_mem: FnRelease,
     release_mem: FnRelease,
     retain_event: FnRelease,
@@ -144,6 +168,33 @@ pub extern "C" fn osvp_cl_context_any_v1() -> Handle {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn osvp_cl_plan_v1(
+    tag: usize,
+    out: *mut CoupledDevice,
+    cap: usize,
+) -> usize {
+    if tag == 0 {
+        return 0;
+    }
+    let plans = PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(plan) = plans.iter().rev().find(|p| p.tag == tag) else {
+        return 0;
+    };
+    if !out.is_null() && cap > 0 {
+        let count = plan.entries.len().min(cap);
+        for (i, &(device, failed)) in plan.entries.iter().take(count).enumerate() {
+            unsafe {
+                out.add(i).write(CoupledDevice {
+                    device: device as Handle,
+                    failed,
+                });
+            }
+        }
+    }
+    plan.entries.len()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn osvp_cl_finish_source_v1(
     context: Handle,
     mem0: Handle,
@@ -162,8 +213,12 @@ pub unsafe extern "C" fn osvp_cl_finish_source_v1(
     let Some(entry) = entry else {
         return 0;
     };
-    if !event.is_null() && unsafe { (entry.retain_event)(event) } == CL_SUCCESS {
-        entry.consumers.push(event as usize);
+    if !event.is_null() {
+        if unsafe { (entry.retain_event)(event) } == CL_SUCCESS {
+            entry.consumers.push(event as usize);
+        } else {
+            entry.tainted = true;
+        }
     }
     entry.readers = entry.readers.saturating_sub(1);
     if entry.readers == 0 {
@@ -237,25 +292,131 @@ fn sibling(_: Handle) -> Handle {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn sibling(device: Handle) -> Handle {
+fn cached_sibling<T: Copy>(
+    cache: &Mutex<Option<T>>,
+    symbol: &[u8],
+    self_addr: *const (),
+    as_addr: fn(T) -> *const (),
+) -> Option<T> {
+    let mut slot = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = *slot {
+        return Some(found);
+    }
     for name in SIBLINGS {
         let Some(library) = open_sibling(name) else {
             continue;
         };
-        let Ok(lookup) = (unsafe { library.get::<Lookup>(b"osvp_cl_context_v1\0") }) else {
+        let Ok(lookup) = (unsafe { library.get::<T>(symbol) }) else {
             continue;
         };
-        let lookup: Lookup = *lookup;
-        if lookup as *const () == osvp_cl_context_v1 as *const () {
+        let lookup: T = *lookup;
+        if as_addr(lookup) == self_addr {
             continue;
         }
-        let context = unsafe { lookup(device) };
-        if !context.is_null() {
-            std::mem::forget(library);
-            return context;
+        std::mem::forget(library);
+        *slot = Some(lookup);
+        return Some(lookup);
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn sibling(device: Handle) -> Handle {
+    static FN: Mutex<Option<Lookup>> = Mutex::new(None);
+    cached_sibling(
+        &FN,
+        b"osvp_cl_context_v1\0",
+        osvp_cl_context_v1 as *const (),
+        |f| f as *const (),
+    )
+    .map_or(std::ptr::null_mut(), |lookup| unsafe { lookup(device) })
+}
+
+pub fn register_plan(tag: usize, active: &[Handle], failed: &[Handle]) {
+    if tag == 0 || active.is_empty() {
+        return;
+    }
+    let mut entries = Vec::with_capacity(active.len() + failed.len());
+    for &device in active {
+        if !device.is_null() {
+            entries.push((device as usize, 0));
         }
     }
-    std::ptr::null_mut()
+    for &device in failed {
+        if !device.is_null() {
+            entries.push((device as usize, 1));
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+    let mut plans = PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+    plans.retain(|p| p.tag != tag);
+    plans.push(StoredPlan { tag, entries });
+}
+
+pub fn unregister_plan(tag: usize) {
+    if tag == 0 {
+        return;
+    }
+    let mut plans = PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+    plans.retain(|p| p.tag != tag);
+}
+
+pub fn copy_plan(from: usize, to: usize) {
+    if let Some(plan) = lookup_plan(from) {
+        let active: Vec<Handle> = plan.active.into_iter().map(|d| d as Handle).collect();
+        let failed: Vec<Handle> = plan.failed.into_iter().map(|d| d as Handle).collect();
+        register_plan(to, &active, &failed);
+    }
+}
+
+pub fn lookup_plan(tag: usize) -> Option<CoupledPlan> {
+    if tag == 0 {
+        return None;
+    }
+    let read_from = |query: unsafe extern "C" fn(usize, *mut CoupledDevice, usize) -> usize| {
+        let count = unsafe { query(tag, std::ptr::null_mut(), 0) };
+        if count == 0 {
+            return None;
+        }
+        let mut buf = vec![
+            CoupledDevice {
+                device: std::ptr::null_mut(),
+                failed: 0,
+            };
+            count
+        ];
+        let actual = unsafe { query(tag, buf.as_mut_ptr(), count) }.min(count);
+        let mut plan = CoupledPlan::default();
+        for entry in &buf[..actual] {
+            if entry.device.is_null() {
+                continue;
+            }
+            if entry.failed == 0 {
+                plan.active.push(entry.device as usize);
+            } else {
+                plan.failed.push(entry.device as usize);
+            }
+        }
+        (!plan.active.is_empty()).then_some(plan)
+    };
+    if let Some(plan) = read_from(osvp_cl_plan_v1) {
+        return Some(plan);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        static FN: Mutex<Option<LookupPlan>> = Mutex::new(None);
+        if let Some(query) = cached_sibling(
+            &FN,
+            b"osvp_cl_plan_v1\0",
+            osvp_cl_plan_v1 as *const (),
+            |f| f as *const (),
+        ) {
+            return read_from(query);
+        }
+    }
+    None
 }
 
 pub fn any_shared() -> Handle {
@@ -264,43 +425,62 @@ pub fn any_shared() -> Handle {
         return own;
     }
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    for name in SIBLINGS {
-        let Some(library) = open_sibling(name) else {
-            continue;
-        };
-        let Ok(lookup) = (unsafe { library.get::<LookupAny>(b"osvp_cl_context_any_v1\0") }) else {
-            continue;
-        };
-        let lookup: LookupAny = *lookup;
-        if lookup as *const () == osvp_cl_context_any_v1 as *const () {
-            continue;
-        }
-        let context = unsafe { lookup() };
-        if !context.is_null() {
-            std::mem::forget(library);
-            return context;
+    {
+        static FN: Mutex<Option<LookupAny>> = Mutex::new(None);
+        if let Some(lookup) = cached_sibling(
+            &FN,
+            b"osvp_cl_context_any_v1\0",
+            osvp_cl_context_any_v1 as *const (),
+            |f| f as *const (),
+        ) {
+            return unsafe { lookup() };
         }
     }
     std::ptr::null_mut()
 }
 
-pub fn shared(device: Handle, create: impl FnOnce() -> Handle) -> Handle {
-    let mut context = osvp_cl_context_v1(device);
+pub fn existing(device: Handle) -> Handle {
+    let context = osvp_cl_context_v1(device);
     if !context.is_null() {
         return context;
     }
-    context = sibling(device);
-    let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(entry) = own.iter().find(|entry| entry.0 == device as usize) {
-        return entry.1 as Handle;
-    }
+    sibling(device)
+}
+
+pub fn register(device: Handle, context: Handle) {
     if context.is_null() {
-        context = create();
+        return;
     }
-    if !context.is_null() {
+    let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if !own.iter().any(|entry| entry.0 == device as usize) {
         own.push((device as usize, context as usize));
     }
-    context
+}
+
+pub fn shared_try<T>(
+    device: Handle,
+    create: impl FnOnce() -> Handle,
+    release: impl FnOnce(Handle),
+    init: impl FnOnce(Handle) -> Option<T>,
+) -> Option<T> {
+    let found = existing(device);
+    let (context, owned) = if found.is_null() {
+        let created = create();
+        if created.is_null() {
+            return None;
+        }
+        (created, true)
+    } else {
+        (found, false)
+    };
+    let Some(result) = init(context) else {
+        if owned {
+            release(context);
+        }
+        return None;
+    };
+    register(device, context);
+    Some(result)
 }
 
 pub fn plane_fingerprint(planes: [(&[u8], usize, usize, usize); 3]) -> u64 {
@@ -400,30 +580,39 @@ pub unsafe fn publish_source(
         event: source.event as usize,
         readers: 0,
         consumers: Vec::new(),
+        tainted: false,
         retain_mem,
         release_mem: cl.ReleaseMemObject,
         retain_event,
         release_event: cl.ReleaseEvent,
     };
-    let mut table = SOURCES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(pos) = table
-        .active
-        .iter()
-        .position(|s| s.context == entry.context && s.hash == entry.hash)
+    let mut dropped = Vec::new();
     {
-        let old = table.active.remove(pos);
-        if old.readers > 0 || !old.consumers.is_empty() {
-            table.retired.push(old);
+        let mut table = SOURCES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = table
+            .active
+            .iter()
+            .position(|s| s.context == entry.context && s.hash == entry.hash)
+        {
+            let old = table.active.remove(pos);
+            if old.readers > 0 || !old.consumers.is_empty() || old.tainted {
+                table.retired.push(old);
+            } else {
+                dropped.push(old);
+            }
         }
-    }
-    if table.active.len() >= HANDOFF_CAP {
-        let old = table.active.remove(0);
-        if old.readers > 0 || !old.consumers.is_empty() {
-            table.retired.push(old);
+        if table.active.len() >= HANDOFF_CAP {
+            let old = table.active.remove(0);
+            if old.readers > 0 || !old.consumers.is_empty() || old.tainted {
+                table.retired.push(old);
+            } else {
+                dropped.push(old);
+            }
         }
+        table.active.push(entry);
+        SOURCE_COUNT.store(table.active.len(), std::sync::atomic::Ordering::Relaxed);
     }
-    table.active.push(entry);
-    SOURCE_COUNT.store(table.active.len(), std::sync::atomic::Ordering::Relaxed);
+    drop(dropped);
 }
 
 pub unsafe fn unpublish_mems(cl: &OpenCl, mems: [usize; 3]) -> bool {
@@ -456,6 +645,9 @@ pub unsafe fn unpublish_mems(cl: &OpenCl, mems: [usize; 3]) -> bool {
     }
     let mut reusable = true;
     for mut entry in removed {
+        if entry.tainted {
+            reusable = false;
+        }
         for ev in entry.consumers.drain(..) {
             if ev != 0 {
                 let h = ev as Handle;
@@ -471,25 +663,13 @@ pub unsafe fn unpublish_mems(cl: &OpenCl, mems: [usize; 3]) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn sibling_finish_source() -> Option<FinishSource> {
-    static FN: OnceLock<Option<FinishSource>> = OnceLock::new();
-    *FN.get_or_init(|| {
-        for name in SIBLINGS {
-            let Some(library) = open_sibling(name) else {
-                continue;
-            };
-            let Ok(lookup) = (unsafe { library.get::<FinishSource>(b"osvp_cl_finish_source_v1\0") })
-            else {
-                continue;
-            };
-            let lookup: FinishSource = *lookup;
-            if lookup as *const () == osvp_cl_finish_source_v1 as *const () {
-                continue;
-            }
-            std::mem::forget(library);
-            return Some(lookup);
-        }
-        None
-    })
+    static FN: Mutex<Option<FinishSource>> = Mutex::new(None);
+    cached_sibling(
+        &FN,
+        b"osvp_cl_finish_source_v1\0",
+        osvp_cl_finish_source_v1 as *const (),
+        |f| f as *const (),
+    )
 }
 
 pub unsafe fn finish_source(context: Handle, mem0: Handle, event: Handle) {
@@ -506,58 +686,50 @@ pub unsafe fn finish_source(context: Handle, mem0: Handle, event: Handle) {
 }
 
 pub fn purge_sources() {
-    let mut table = SOURCES.lock().unwrap_or_else(PoisonError::into_inner);
-    table.active.clear();
-    table.retired.retain(|e| e.readers > 0);
-    SOURCE_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    let mut dropped = Vec::new();
+    {
+        let mut table = SOURCES.lock().unwrap_or_else(PoisonError::into_inner);
+        let SourceTable { active, retired } = &mut *table;
+        for entry in active.drain(..) {
+            if entry.readers > 0 || !entry.consumers.is_empty() || entry.tainted {
+                retired.push(entry);
+            } else {
+                dropped.push(entry);
+            }
+        }
+        let mut i = 0;
+        while i < retired.len() {
+            if retired[i].readers == 0 && retired[i].consumers.is_empty() && !retired[i].tainted {
+                dropped.push(retired.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        SOURCE_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    drop(dropped);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-type HasSources = unsafe extern "C" fn() -> i32;
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn sibling_has_sources() -> Option<HasSources> {
-    static FN: OnceLock<Option<HasSources>> = OnceLock::new();
-    *FN.get_or_init(|| {
-        for name in SIBLINGS {
-            let Some(library) = open_sibling(name) else {
-                continue;
-            };
-            let Ok(lookup) = (unsafe { library.get::<HasSources>(b"osvp_cl_has_sources_v1\0") })
-            else {
-                continue;
-            };
-            let lookup: HasSources = *lookup;
-            if lookup as *const () == osvp_cl_has_sources_v1 as *const () {
-                continue;
-            }
-            std::mem::forget(library);
-            return Some(lookup);
-        }
-        None
-    })
+    static FN: Mutex<Option<HasSources>> = Mutex::new(None);
+    cached_sibling(
+        &FN,
+        b"osvp_cl_has_sources_v1\0",
+        osvp_cl_has_sources_v1 as *const (),
+        |f| f as *const (),
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn sibling_has_ptr() -> Option<HasPtr> {
-    static FN: OnceLock<Option<HasPtr>> = OnceLock::new();
-    *FN.get_or_init(|| {
-        for name in SIBLINGS {
-            let Some(library) = open_sibling(name) else {
-                continue;
-            };
-            let Ok(lookup) = (unsafe { library.get::<HasPtr>(b"osvp_cl_has_ptr_v1\0") }) else {
-                continue;
-            };
-            let lookup: HasPtr = *lookup;
-            if lookup as *const () == osvp_cl_has_ptr_v1 as *const () {
-                continue;
-            }
-            std::mem::forget(library);
-            return Some(lookup);
-        }
-        None
-    })
+    static FN: Mutex<Option<HasPtr>> = Mutex::new(None);
+    cached_sibling(
+        &FN,
+        b"osvp_cl_has_ptr_v1\0",
+        osvp_cl_has_ptr_v1 as *const (),
+        |f| f as *const (),
+    )
 }
 
 pub unsafe fn has_shared_ptr(context: Handle, y_ptr: usize) -> bool {
@@ -591,26 +763,13 @@ pub fn has_shared_sources() -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn sibling_lookup_source() -> Option<LookupSource> {
-    static FN: OnceLock<Option<LookupSource>> = OnceLock::new();
-    *FN.get_or_init(|| {
-        for name in SIBLINGS {
-            let Some(library) = open_sibling(name) else {
-                continue;
-            };
-            let Ok(lookup) =
-                (unsafe { library.get::<LookupSource>(b"osvp_cl_lookup_source_v1\0") })
-            else {
-                continue;
-            };
-            let lookup: LookupSource = *lookup;
-            if lookup as *const () == osvp_cl_lookup_source_v1 as *const () {
-                continue;
-            }
-            std::mem::forget(library);
-            return Some(lookup);
-        }
-        None
-    })
+    static FN: Mutex<Option<LookupSource>> = Mutex::new(None);
+    cached_sibling(
+        &FN,
+        b"osvp_cl_lookup_source_v1\0",
+        osvp_cl_lookup_source_v1 as *const (),
+        |f| f as *const (),
+    )
 }
 
 pub unsafe fn lookup_source(context: Handle, hash: u64) -> Option<SharedSource> {
@@ -632,24 +791,13 @@ pub unsafe fn lookup_source(context: Handle, hash: u64) -> Option<SharedSource> 
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn sibling_cpu_active() -> Option<CpuActive> {
-    static FN: OnceLock<Option<CpuActive>> = OnceLock::new();
-    *FN.get_or_init(|| {
-        for name in SIBLINGS {
-            let Some(library) = open_sibling(name) else {
-                continue;
-            };
-            let Ok(lookup) = (unsafe { library.get::<CpuActive>(b"osvp_cpu_active_v1\0") }) else {
-                continue;
-            };
-            let lookup: CpuActive = *lookup;
-            if lookup as *const () == osvp_cpu_active_v1 as *const () {
-                continue;
-            }
-            std::mem::forget(library);
-            return Some(lookup);
-        }
-        None
-    })
+    static FN: Mutex<Option<CpuActive>> = Mutex::new(None);
+    cached_sibling(
+        &FN,
+        b"osvp_cpu_active_v1\0",
+        osvp_cpu_active_v1 as *const (),
+        |f| f as *const (),
+    )
 }
 
 pub fn cpu_busy(delta: isize) -> usize {

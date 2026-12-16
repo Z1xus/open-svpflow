@@ -1,4 +1,7 @@
-use crate::{metadata, params::Value};
+use crate::{
+    metadata,
+    params::{GpuSelection, Value},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SourceInfo {
@@ -90,10 +93,11 @@ pub struct NvofOptions {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 pub struct GpuOptions {
     pub render_cpu: bool,
-    pub id: i64,
+    pub selection: GpuSelection,
+    pub stripe: usize,
     pub qn: i64,
     pub api: i64,
 }
@@ -194,10 +198,10 @@ impl Options {
         }
     }
 
-    pub fn from_value(value: &Value, mode: i32) -> Self {
+    pub fn from_value(value: &Value, mode: i32) -> Result<Self, String> {
         let hdr = HdrOptions::from_value(value);
         let render = RenderOptions::from_value(value);
-        Self {
+        Ok(Self {
             rate: Rate {
                 absolute: value.bool_at(&["rate", "abs"]).unwrap_or(false),
                 num: value.int_at(&["rate", "num"]),
@@ -218,13 +222,13 @@ impl Options {
             render,
             hdr,
             nvof: NvofOptions::from_value(value),
-            gpu: GpuOptions::from_value(value),
+            gpu: GpuOptions::from_value(value)?,
             algo: value.int_at(&["algo"]),
             block: value.bool_at(&["block"]).unwrap_or(false),
             cubic: value.int_at(&["cubic"]),
             fallback: value.bool_at(&["fallback"]).unwrap_or(false),
             mt: value.int_at(&["mt"]).unwrap_or(0),
-        }
+        })
     }
 
     pub fn validate(&self, mode: i32) -> Result<(), ValidateError> {
@@ -436,8 +440,12 @@ impl Options {
         self.gpu.render_cpu
     }
 
-    pub const fn gpu_id(&self) -> i64 {
-        self.gpu.id
+    pub const fn gpu_selection(&self) -> &GpuSelection {
+        &self.gpu.selection
+    }
+
+    pub const fn gpu_stripe(&self) -> usize {
+        self.gpu.stripe
     }
 
     pub const fn gpu_qn(&self) -> i64 {
@@ -691,7 +699,8 @@ impl Default for GpuOptions {
     fn default() -> Self {
         Self {
             render_cpu: false,
-            id: -1,
+            selection: GpuSelection::Auto,
+            stripe: 1,
             qn: 2,
             api: 0,
         }
@@ -849,13 +858,14 @@ impl NvofOptions {
 }
 
 impl GpuOptions {
-    fn from_value(value: &Value) -> Self {
-        Self {
+    fn from_value(value: &Value) -> Result<Self, String> {
+        Ok(Self {
             render_cpu: value.string_at(&["render"]) == Some("null"),
-            id: value.int_at(&["gpuid"]).unwrap_or(-1),
+            selection: value.gpu_selection()?,
+            stripe: value.gpu_stripe()?,
             qn: value.int_at(&["gpu_qn"]).unwrap_or(2).max(1),
             api: gpu_api(value.int_at(&["api"]).unwrap_or(0)),
-        }
+        })
     }
 }
 

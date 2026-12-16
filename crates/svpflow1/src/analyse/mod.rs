@@ -12,7 +12,7 @@ mod planes;
 mod pyramid;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use gpu::{purge, trim};
+pub(crate) use gpu::{RefineGpu, open_gpu, purge, trim};
 pub(crate) use params::{AnalyseParams, SuperParams};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use planes::plane_size;
@@ -59,6 +59,7 @@ pub(crate) fn analyse(
     current: &SuperFrameView<'_>,
     next: &SuperFrameView<'_>,
     keys: Option<[(usize, i32, u32); 2]>,
+    gpu: Option<&'static gpu::RefineGpu>,
 ) -> Vec<u32> {
     let count = params.output_count();
     let mut words = vec![0u32; frame_len(params) / 4];
@@ -103,18 +104,14 @@ pub(crate) fn analyse(
             && svpflow_core::threads::workers() >= 6;
         #[cfg(not(target_arch = "wasm32"))]
         let plan = keys
-            .filter(|_| {
-                !prefer_cpu_overlap
-                    && params.gpu_mode == 1
-                    && gpu::refine_gpu()
-                        .is_some_and(|gpus| gpus.cards.iter().any(gpu::RefineGpu::chain_ready))
-            })
-            .and_then(|_| chain::ChainPlan::new(params, first, second));
+            .filter(|_| !prefer_cpu_overlap && params.gpu_mode == 1 && gpu.is_some())
+            .and_then(|_| chain::ChainPlan::new(params, first, second))
+            .filter(|_| gpu.is_some_and(gpu::RefineGpu::chain_ready));
         #[cfg(target_arch = "wasm32")]
         let plan: Option<()> = None;
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Some(plan), Some(keys)) = (&plan, keys) {
-            if let Some(failed) = run_chain(params, plan, [first, second], keys, outputs) {
+        if let (Some(plan), Some(keys), Some(gpu)) = (&plan, keys, gpu) {
+            if let Some(failed) = run_chain(params, plan, gpu, [first, second], keys, outputs) {
                 cpu_search_stages(params, first, second, failed);
             }
             return words;
@@ -147,13 +144,9 @@ pub(crate) fn analyse(
                     && params.stages[1..]
                         .iter()
                         .any(|stage| stage.gpu_refinable(params))))
-        .then(gpu::refine_gpu)
+        .then_some(gpu)
         .flatten();
         let order = keys.map_or(0, |k| k[0].1.min(k[1].1));
-        #[cfg(not(target_arch = "wasm32"))]
-        let selected = gpu.map(|cards| (cards, cards.assign()));
-        #[cfg(not(target_arch = "wasm32"))]
-        let gpu = selected.as_ref().map(|(cards, slot)| cards.get(slot));
         let mut session = gpu.map(|gpu| gpu.session(order));
         if let Some(session) = session.as_mut() {
             let keys = keys.unwrap_or_default();
@@ -169,6 +162,7 @@ pub(crate) fn analyse(
                 };
                 let planes = gpu::Planes {
                     data: [level.y.data(), level.u.data(), level.v.data()],
+                    source_ptr: level.y.data().as_ptr() as usize,
                     pitch: [level.y.pitch, level.u.pitch, level.v.pitch],
                     base: [level.y.base(), level.u.base(), level.v.base()],
                     width: [
@@ -516,6 +510,7 @@ fn search_stages(
 fn run_chain<'o>(
     params: &AnalyseParams,
     plan: &chain::ChainPlan,
+    gpu: &'static gpu::RefineGpu,
     frames: [&SuperFrameView<'_>; 2],
     keys: [(usize, i32, u32); 2],
     mut outputs: [Option<&'o mut [u32]>; 2],
@@ -527,9 +522,7 @@ fn run_chain<'o>(
             Some(cpu_search(params, plan, frames)?)
         };
         let staged = frames.map(zero_pads);
-        let gpus = gpu::refine_gpu()?;
-        let assignment = gpus.assign_if(gpu::RefineGpu::chain_ready)?;
-        let mut session = gpus.get(&assignment).session(keys[0].1.min(keys[1].1));
+        let mut session = gpu.session(keys[0].1.min(keys[1].1));
         for (slot, (frame, key)) in frames.into_iter().zip(keys).enumerate() {
             let level = frame.level(0);
             let planes = gpu::Planes {
@@ -537,6 +530,7 @@ fn run_chain<'o>(
                     Some([y, u, v]) => [y, u, v],
                     None => [level.y.data(), level.u.data(), level.v.data()],
                 },
+                source_ptr: level.y.data().as_ptr() as usize,
                 pitch: [level.y.pitch, level.u.pitch, level.v.pitch],
                 base: [level.y.base(), level.u.base(), level.v.base()],
                 width: [

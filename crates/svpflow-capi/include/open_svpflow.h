@@ -21,6 +21,23 @@ enum {
     OSVP_YUV444P10
 };
 
+enum {
+    OSVP_GPU_AVAILABLE = 1 << 0,
+    OSVP_GPU_COMPILER = 1 << 1,
+    OSVP_GPU_IMAGES = 1 << 2
+};
+
+typedef struct {
+    uint32_t size;
+    int32_t index;
+    uint32_t vendor_id;
+    uint32_t compute_units;
+    int32_t unified_memory;
+    uint32_t flags;
+    char name[256];
+    char driver[128];
+} osvp_gpu_info_t;
+
 typedef struct {
     int32_t format;
     int32_t width;
@@ -47,6 +64,10 @@ int32_t osvp_error_callback(void);
 /* caps all library threads, 0 uses the cores. free all clips before the last context is destroyed */
 void osvp_set_threads(int32_t count);
 void *osvp_cl_context(void);
+/* with out == NULL, returns the number of deduplicated ranked gpus. otherwise zero-init *out or
+   set out->size = sizeof(osvp_gpu_info_t); index is the ranked position and out->index is the raw
+   opencl device index for gpuid. returns 1 on success, 0 if index is out of range or size is too small */
+int32_t osvp_gpu_info(int32_t index, osvp_gpu_info_t *out);
 
 osvp_context *osvp_create(const char *plugin_dir);
 void osvp_destroy(osvp_context *context);

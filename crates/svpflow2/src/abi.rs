@@ -11,7 +11,7 @@ const STILL_ARGS: &std::ffi::CStr =
 const PEEL: [(&std::ffi::CStr, &std::ffi::CStr, vs::Create); 3] = [
     (
         c"Layer",
-        c"clip:clip;vectors:clip;vdata:int;limit:float:opt",
+        c"clip:clip;vectors:clip;vdata:int;limit:float:opt;opt:data:opt",
         crate::peel::create_layer,
     ),
     (c"Peel", c"clip:clip;layer:clip", crate::peel::create_peel),

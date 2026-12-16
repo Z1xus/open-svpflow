@@ -37,6 +37,12 @@ struct State {
     _live: svpflow_host::Live,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        svpflow_host::context::unregister_plan(self.header.as_ptr() as usize);
+    }
+}
+
 type Process = unsafe fn(&State, &Api, vs::ConstRaw, vs::Raw);
 
 unsafe fn fail(output: vs::Raw, vsapi: vs::ConstRaw, node: vs::Raw, message: &std::ffi::CStr) {
@@ -163,6 +169,7 @@ pub(crate) unsafe extern "system" fn create_double_vectors(
     }
     let multiply = 2 / small[4];
     header[4] = 1;
+    svpflow_host::context::copy_plan(vdata as usize, header.as_ptr() as usize);
     unsafe { set_int(output, c"data".as_ptr(), header.as_ptr() as i64, 0) };
     let state = State {
         node,

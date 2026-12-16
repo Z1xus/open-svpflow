@@ -328,6 +328,9 @@ impl Layers {
             keep(&mut self.stats, key, &stats, STATS_CAP);
             Some(stats)
         });
+        if !whole {
+            return None;
+        }
         let parts = parts.each_ref().map(Option::as_deref);
         let fit = Arc::new(layer::fit(
             parts,
@@ -436,6 +439,32 @@ fn size(info: &vs::VideoInfo) -> (usize, usize) {
     (info.width as usize, info.height as usize)
 }
 
+unsafe fn layer_selection(
+    input: vs::ConstRaw,
+    vsapi: vs::ConstRaw,
+) -> Result<svpflow_core::params::GpuSelection, String> {
+    let (Some(get_data), Some(get_size)) = (unsafe {
+        (
+            vs::table_fn::<vs::PropGetData>(vsapi, vs::PROP_GET_DATA),
+            vs::table_fn::<vs::PropGetDataSize>(vsapi, vs::PROP_GET_DATA_SIZE),
+        )
+    }) else {
+        return Ok(svpflow_core::params::GpuSelection::Auto);
+    };
+    let mut error = 0;
+    let ptr = unsafe { get_data(input, c"opt".as_ptr(), 0, &raw mut error) };
+    if ptr.is_null() || error != 0 {
+        return Ok(svpflow_core::params::GpuSelection::Auto);
+    }
+    let size = unsafe { get_size(input, c"opt".as_ptr(), 0, &raw mut error) };
+    if size <= 0 || error != 0 {
+        return Ok(svpflow_core::params::GpuSelection::Auto);
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size as usize) };
+    let value = crate::params::parse(bytes)?;
+    value.gpu_selection()
+}
+
 pub(crate) unsafe extern "system" fn create_layer(
     input: vs::ConstRaw,
     output: vs::Raw,
@@ -446,14 +475,30 @@ pub(crate) unsafe extern "system" fn create_layer(
     let Some((nodes, [info, _])) = (unsafe { clips(input, vsapi, [c"clip", c"vectors"]) }) else {
         return 0;
     };
-    let state = (|| {
-        let get_int = unsafe { vs::table_fn::<vs::PropGetInt>(vsapi, vs::PROP_GET_INT) }?;
-        let get_float = unsafe { vs::table_fn::<vs::PropGetFloat>(vsapi, vs::PROP_GET_FLOAT) }?;
-        let preset = unsafe { vs::table_fn::<vs::GetFormatPreset>(vsapi, vs::GET_FORMAT_PRESET) }?;
+    let selection = match unsafe { layer_selection(input, vsapi) } {
+        Ok(selection) => selection,
+        Err(message) => {
+            unsafe { vs::free_nodes(nodes, vsapi) };
+            let message = std::ffi::CString::new(format!("SVLayer: {message}")).unwrap_or_default();
+            unsafe { filter::set_error(output, vsapi, message.as_ptr()) };
+            return 0;
+        }
+    };
+    let state: Result<State, String> = (|| {
+        let invalid = || {
+            "SVLayer: the clip must be YUV420P8 or YUV444P8 with its vectors from SVAnalyse"
+                .to_owned()
+        };
+        let get_int = unsafe { vs::table_fn::<vs::PropGetInt>(vsapi, vs::PROP_GET_INT) }
+            .ok_or_else(invalid)?;
+        let get_float = unsafe { vs::table_fn::<vs::PropGetFloat>(vsapi, vs::PROP_GET_FLOAT) }
+            .ok_or_else(invalid)?;
+        let preset = unsafe { vs::table_fn::<vs::GetFormatPreset>(vsapi, vs::GET_FORMAT_PRESET) }
+            .ok_or_else(invalid)?;
         let mut error = 0;
         let vdata = unsafe { get_int(input, c"vdata".as_ptr(), 0, &raw mut error) };
         let metadata::VectorRecord::Ready(data) = (unsafe { metadata::vector_data(vdata) }) else {
-            return None;
+            return Err(invalid());
         };
         let limit = unsafe { get_float(input, c"limit".as_ptr(), 0, &raw mut error) };
         let id = if ratio(&info) == 1 {
@@ -464,9 +509,14 @@ pub(crate) unsafe extern "system" fn create_layer(
         let format = unsafe { preset(id, core) };
         let even = info.width % 2 == 0 && info.height % 2 == 0;
         let fits = video_format::is_cpu_source(&info) && even && info.num_frames > 1;
-        let gpu = fits
-            .then(|| GpuContext::new(-1, 2, 8, false))
-            .flatten()
+        if !fits || format.is_null() {
+            return Err(invalid());
+        }
+        let coupled = (vdata != 0)
+            .then(|| svpflow_host::context::lookup_plan(vdata as usize))
+            .flatten();
+        let gpu = GpuContext::open_single(&selection, coupled.as_ref(), 2, 8, false)
+            .map_err(|e| format!("SVLayer: {e}"))?
             .map(|context| {
                 let mut reference = svpflow_core::smooth_options::Options::for_mode(0).reference();
                 reference.cubic = 0;
@@ -484,7 +534,7 @@ pub(crate) unsafe extern "system" fn create_layer(
                     ),
                 })
             });
-        (fits && !format.is_null()).then(|| State {
+        Ok(State {
             kind: Kind::Layer {
                 data,
                 limit: layer::limit((error == 0).then_some(limit)),
@@ -505,12 +555,14 @@ pub(crate) unsafe extern "system" fn create_layer(
             _live: svpflow_host::Live::new(crate::abi::osvp_plugin_stop),
         })
     })();
-    if state.is_none() {
-        unsafe { vs::free_nodes(nodes, vsapi) };
+    match state {
+        Ok(state) => unsafe { create(Ok(state), c"SVLayer", input, output, core, vsapi) },
+        Err(message) => {
+            unsafe { vs::free_nodes(nodes, vsapi) };
+            let message = std::ffi::CString::new(message).unwrap_or_default();
+            unsafe { filter::set_error(output, vsapi, message.as_ptr()) };
+        }
     }
-    let state = state
-        .ok_or(c"SVLayer: the clip must be YUV420P8 or YUV444P8 with its vectors from SVAnalyse");
-    unsafe { create(state, c"SVLayer", input, output, core, vsapi) };
     0
 }
 
@@ -860,12 +912,7 @@ unsafe extern "system" fn get_frame(
                     let chunks = last / layer::CHUNK;
                     let active_gpu = gpu.filter(|gpu| !gpu.context.cpu_render());
                     let mut missing = match active_gpu {
-                        Some(gpu) => {
-                            let mut missing = gpu.context.layer_hold(chunk, chunks, &mut held.gpu);
-                            // the cpu fit needs this chunk when the gpu fit fails
-                            missing.push(chunk);
-                            missing
-                        }
+                        Some(gpu) => gpu.context.layer_hold(chunk, chunks, &mut held.gpu),
                         None => layers.lock().ok()?.hold(chunk, chunks, &mut held.cpu),
                     };
                     missing.sort_unstable();
@@ -910,12 +957,7 @@ unsafe extern "system" fn get_frame(
                     unsafe { state.layer(&api, &fit, core) }?
                 } else {
                     let fit = layers.fit(&chunks, chunk, *limit, *proof, true, &held.cpu)?;
-                    let built = unsafe { state.layer(&api, &fit, core) }?;
-                    // a partial fit must not outlive the gpu failure
-                    if layers.ready(chunk).is_none() {
-                        return Some(built);
-                    }
-                    built
+                    unsafe { state.layer(&api, &fit, core) }?
                 };
                 Some(unsafe { State::layer_store(&api, cached_frames, chunk, built, core) })
             }

@@ -3,8 +3,9 @@
 use core::ffi::c_void;
 use std::ffi::CString;
 
+use svpflow_core::params::GpuSelection;
 use svpflow_host::context::{finish_source, has_shared_ptr, lookup_source, plane_fingerprint};
-use svpflow_host::hardware::{GpuProfile, GpuVendor};
+use svpflow_host::hardware::{DevicePlan, GpuProfile, GpuVendor};
 use svpflow_host::opencl::{
     CL_FALSE, CL_MAP_READ, CL_MEM_ALLOC_HOST_PTR, CL_MEM_COPY_HOST_PTR,
     CL_MEM_OBJECT_ALLOCATION_FAILURE, CL_MEM_READ_WRITE, CL_OUT_OF_HOST_MEMORY,
@@ -153,7 +154,7 @@ struct SuperEntry {
     release_event: FnRelease,
     release: FnRelease,
     pool: std::sync::Arc<ImagePool>,
-    pool_cap: usize,
+    pool_cap: std::sync::atomic::AtomicUsize,
     dims: (usize, usize),
     luma: (usize, usize),
 }
@@ -179,20 +180,27 @@ unsafe impl Sync for SuperEntry {}
 impl Drop for SuperEntry {
     fn drop(&mut self) {
         if !self.ready.is_null() {
-            unsafe {
-                (self.wait)(1, &raw const self.ready);
-                (self.release_event)(self.ready);
+            let status = unsafe { (self.wait)(1, &raw const self.ready) };
+            unsafe { (self.release_event)(self.ready) };
+            if status != CL_SUCCESS {
+                *self.pool_cap.get_mut() = 0;
             }
         }
-        if let Some(Some((StillMask(still, done), _))) = self.still.get() {
+        if let Some(Some((StillMask(still, done), second))) = self.still.get() {
             unsafe {
-                (self.wait)(1, done);
+                if (self.wait)(1, done) != CL_SUCCESS {
+                    *self.pool_cap.get_mut() = 0;
+                    second
+                        .pool_cap
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                }
                 (self.release_event)(*done);
                 (self.release)(*still);
             }
         }
+        let cap = *self.pool_cap.get_mut();
         if let Ok(mut pool) = self.pool.lock()
-            && pool.len() < self.pool_cap
+            && pool.len() < cap
         {
             pool.push(PooledImages {
                 dims: self.dims,
@@ -460,232 +468,274 @@ impl GpuContext {
         }
     }
 
-    pub fn new(gpuid: i32, qn: i64, depth: u32, linear: bool) -> Option<Self> {
-        unsafe { Self::open(gpuid, qn, depth, linear, false) }
-            .ok()?
-            .pop()
-    }
-
-    pub fn all(
-        gpuid: i32,
+    pub fn open_single(
+        selection: &GpuSelection,
+        coupled: Option<&svpflow_host::context::CoupledPlan>,
         qn: i64,
         depth: u32,
         linear: bool,
-    ) -> Option<svpflow_host::hardware::Devices<Self>> {
-        let cards = unsafe { Self::open(gpuid, qn, depth, linear, gpuid < 0) }.ok()?;
-        svpflow_host::hardware::Devices::new(cards)
-    }
-
-    unsafe fn open(
-        gpuid: i32,
-        qn: i64,
-        depth: u32,
-        linear: bool,
-        all: bool,
-    ) -> Result<Vec<Self>, String> {
+    ) -> Result<Option<Self>, String> {
         let num_units = usize::try_from(qn)
             .unwrap_or(DEFAULT_UNITS)
             .clamp(MIN_UNITS, MAX_UNITS);
-        let cl = std::sync::Arc::new(unsafe { OpenCl::load()? });
-        let mut cards = Vec::new();
-        for device in unsafe { cl.gpu_devices(usize::try_from(gpuid).ok()) } {
-            let Some(&Shared {
-                context,
-                program,
-                ref variants,
-            }) = (unsafe { shared(&cl, device, depth) })
-            else {
+        let cl = match unsafe { OpenCl::load() } {
+            Ok(cl) => std::sync::Arc::new(cl),
+            Err(error) => {
+                return if selection.is_explicit() {
+                    Err(error)
+                } else {
+                    Ok(None)
+                };
+            }
+        };
+        let devices = unsafe { cl.core.gpu_devices() };
+        svpflow_host::hardware::open_single(&devices, true, selection, coupled, |info| unsafe {
+            Self::open_device(
+                std::sync::Arc::clone(&cl),
+                info.handle(),
+                num_units,
+                depth,
+                linear,
+            )
+        })
+    }
+
+    pub fn open_plan(
+        selection: &GpuSelection,
+        stripe: usize,
+        coupled: Option<&svpflow_host::context::CoupledPlan>,
+        qn: i64,
+        depth: u32,
+        linear: bool,
+    ) -> Result<Option<DevicePlan<Self>>, String> {
+        let num_units = usize::try_from(qn)
+            .unwrap_or(DEFAULT_UNITS)
+            .clamp(MIN_UNITS, MAX_UNITS);
+        let cl = match unsafe { OpenCl::load() } {
+            Ok(cl) => std::sync::Arc::new(cl),
+            Err(error) => {
+                return if selection.is_explicit() {
+                    Err(error)
+                } else {
+                    Ok(None)
+                };
+            }
+        };
+        let devices = unsafe { cl.core.gpu_devices() };
+        svpflow_host::hardware::open_plan(
+            &devices,
+            true,
+            selection,
+            stripe,
+            coupled,
+            |info| unsafe {
+                Self::open_device(
+                    std::sync::Arc::clone(&cl),
+                    info.handle(),
+                    num_units,
+                    depth,
+                    linear,
+                )
+            },
+        )
+    }
+
+    unsafe fn open_device(
+        cl: std::sync::Arc<OpenCl>,
+        device: ClDeviceId,
+        num_units: usize,
+        depth: u32,
+        linear: bool,
+    ) -> Option<Self> {
+        let &Shared {
+            context,
+            program,
+            ref variants,
+        } = unsafe { shared(&cl, device, depth) }?;
+        let profile = unsafe { GpuProfile::probe(&cl.core, device) };
+        let workers = svpflow_core::threads::workers();
+        let target_units = profile.render_units(num_units, workers);
+        let mut err = 0;
+        let mut units = Vec::with_capacity(target_units);
+        let name = CString::new("render_frame").ok()?;
+        for _ in 0..target_units {
+            let mut errs = [0; 3];
+            let kernel = unsafe { (cl.CreateKernel)(program, name.as_ptr(), &raw mut errs[0]) };
+            let queue = unsafe { (cl.CreateCommandQueue)(context, device, 0, &raw mut errs[1]) };
+            let xfer = unsafe { (cl.CreateCommandQueue)(context, device, 0, &raw mut errs[2]) };
+            if errs == [CL_SUCCESS; 3]
+                && !kernel.is_null()
+                && !queue.is_null()
+                && !xfer.is_null()
+            {
+                units.push(std::sync::Mutex::new(Unit::new(kernel, queue, xfer)));
                 continue;
-            };
-            let profile = unsafe { GpuProfile::probe(&cl.core, device) };
-            let workers = svpflow_core::threads::workers();
-            let target_units = profile.render_units(num_units, workers);
-            let mut err = 0;
-            let mut units = Vec::with_capacity(target_units);
-            for _ in 0..target_units {
-                let name = CString::new("render_frame").map_err(|_| "nul")?;
-                let mut errs = [0; 3];
-                let kernel = unsafe { (cl.CreateKernel)(program, name.as_ptr(), &raw mut errs[0]) };
-                let queue =
-                    unsafe { (cl.CreateCommandQueue)(context, device, 0, &raw mut errs[1]) };
-                let xfer = unsafe { (cl.CreateCommandQueue)(context, device, 0, &raw mut errs[2]) };
-                if errs == [CL_SUCCESS; 3]
-                    && !kernel.is_null()
-                    && !queue.is_null()
-                    && !xfer.is_null()
-                {
-                    units.push(std::sync::Mutex::new(Unit::new(kernel, queue, xfer)));
-                    continue;
+            }
+            unsafe {
+                if !kernel.is_null() {
+                    (cl.ReleaseKernel)(kernel);
                 }
+                for queue in [queue, xfer].into_iter().filter(|queue| !queue.is_null()) {
+                    (cl.ReleaseCommandQueue)(queue);
+                }
+            }
+        }
+        if units.is_empty() {
+            return None;
+        }
+        let linear_name = CString::new("linear_luma").ok()?;
+        let mut kerr = 0;
+        let linear_kernel =
+            unsafe { (cl.CreateKernel)(program, linear_name.as_ptr(), &raw mut kerr) };
+        let mut cerr = 0;
+        let copy_kernel =
+            unsafe { (cl.CreateKernel)(program, c"copy_planes_to_packed".as_ptr(), &raw mut cerr) };
+        let copy_kernel = if cerr == CL_SUCCESS {
+            copy_kernel
+        } else {
+            std::ptr::null_mut()
+        };
+        let cache_queue = unsafe { (cl.CreateCommandQueue)(context, device, 0, &raw mut err) };
+        if kerr != CL_SUCCESS
+            || linear_kernel.is_null()
+            || err != CL_SUCCESS
+            || cache_queue.is_null()
+        {
+            unsafe {
+                if !linear_kernel.is_null() {
+                    (cl.ReleaseKernel)(linear_kernel);
+                }
+                if !copy_kernel.is_null() {
+                    (cl.ReleaseKernel)(copy_kernel);
+                }
+                if !cache_queue.is_null() {
+                    (cl.ReleaseCommandQueue)(cache_queue);
+                }
+                for unit in &units {
+                    if let Ok(unit) = unit.lock() {
+                        (cl.ReleaseKernel)(unit.kernel);
+                        (cl.ReleaseCommandQueue)(unit.queue);
+                        (cl.ReleaseCommandQueue)(unit.xfer);
+                    }
+                }
+            }
+            return None;
+        }
+        let mut cache_resources = vec![std::sync::Mutex::new(CacheResources {
+            kernel: linear_kernel,
+            copy_kernel,
+            queue: cache_queue,
+        })];
+        let upload_queues = profile.upload_queues(workers).max(UPLOAD_QUEUES);
+        for _ in 1..upload_queues {
+            let mut kerr = 0;
+            let kernel =
+                unsafe { (cl.CreateKernel)(program, linear_name.as_ptr(), &raw mut kerr) };
+            let mut cerr = 0;
+            let copy = unsafe {
+                (cl.CreateKernel)(program, c"copy_planes_to_packed".as_ptr(), &raw mut cerr)
+            };
+            let copy = if cerr == CL_SUCCESS {
+                copy
+            } else {
+                std::ptr::null_mut()
+            };
+            let queue = unsafe { (cl.CreateCommandQueue)(context, device, 0, &raw mut err) };
+            if kerr != CL_SUCCESS || kernel.is_null() || err != CL_SUCCESS || queue.is_null() {
                 unsafe {
                     if !kernel.is_null() {
                         (cl.ReleaseKernel)(kernel);
                     }
-                    for queue in [queue, xfer].into_iter().filter(|queue| !queue.is_null()) {
+                    if !copy.is_null() {
+                        (cl.ReleaseKernel)(copy);
+                    }
+                    if !queue.is_null() {
                         (cl.ReleaseCommandQueue)(queue);
                     }
                 }
-            }
-            if units.is_empty() {
-                continue;
-            }
-            let linear_name = CString::new("linear_luma").map_err(|_| "nul")?;
-            let mut kerr = 0;
-            let linear_kernel =
-                unsafe { (cl.CreateKernel)(program, linear_name.as_ptr(), &raw mut kerr) };
-            let mut cerr = 0;
-            let copy_kernel =
-                unsafe { (cl.CreateKernel)(program, c"copy_planes_to_packed".as_ptr(), &raw mut cerr) };
-            let copy_kernel = if cerr == CL_SUCCESS {
-                copy_kernel
-            } else {
-                std::ptr::null_mut()
-            };
-            let cache_queue = unsafe { (cl.CreateCommandQueue)(context, device, 0, &raw mut err) };
-            if kerr != CL_SUCCESS
-                || linear_kernel.is_null()
-                || err != CL_SUCCESS
-                || cache_queue.is_null()
-            {
-                unsafe {
-                    if !linear_kernel.is_null() {
-                        (cl.ReleaseKernel)(linear_kernel);
-                    }
-                    if !copy_kernel.is_null() {
-                        (cl.ReleaseKernel)(copy_kernel);
-                    }
-                    if !cache_queue.is_null() {
-                        (cl.ReleaseCommandQueue)(cache_queue);
-                    }
-                    for unit in &units {
-                        if let Ok(unit) = unit.lock() {
-                            (cl.ReleaseKernel)(unit.kernel);
-                            (cl.ReleaseCommandQueue)(unit.queue);
-                            (cl.ReleaseCommandQueue)(unit.xfer);
-                        }
-                    }
-                }
-                continue;
-            }
-            let mut cache_resources = vec![std::sync::Mutex::new(CacheResources {
-                kernel: linear_kernel,
-                copy_kernel,
-                queue: cache_queue,
-            })];
-            let upload_queues = profile.upload_queues(workers).max(UPLOAD_QUEUES);
-            for _ in 1..upload_queues {
-                let mut kerr = 0;
-                let kernel =
-                    unsafe { (cl.CreateKernel)(program, linear_name.as_ptr(), &raw mut kerr) };
-                let mut cerr = 0;
-                let copy = unsafe {
-                    (cl.CreateKernel)(program, c"copy_planes_to_packed".as_ptr(), &raw mut cerr)
-                };
-                let copy = if cerr == CL_SUCCESS {
-                    copy
-                } else {
-                    std::ptr::null_mut()
-                };
-                let queue = unsafe { (cl.CreateCommandQueue)(context, device, 0, &raw mut err) };
-                if kerr != CL_SUCCESS || kernel.is_null() || err != CL_SUCCESS || queue.is_null() {
-                    unsafe {
-                        if !kernel.is_null() {
-                            (cl.ReleaseKernel)(kernel);
-                        }
-                        if !copy.is_null() {
-                            (cl.ReleaseKernel)(copy);
-                        }
-                        if !queue.is_null() {
-                            (cl.ReleaseCommandQueue)(queue);
-                        }
-                    }
-                    break;
-                }
-                cache_resources.push(std::sync::Mutex::new(CacheResources {
-                    kernel,
-                    copy_kernel: copy,
-                    queue,
-                }));
-            }
-            let device_name = unsafe { device_name(&cl, device) };
-            let total = unsafe { device_size(&cl, device, CL_DEVICE_GLOBAL_MEM_SIZE) };
-            let frame_budget = total.unwrap_or(usize::MAX) / FRAME_BUDGET_SHARE;
-            let vram = unsafe { vram::Vram::open(&cl, device) };
-            let max_param = unsafe { device_size(&cl, device, CL_DEVICE_MAX_PARAMETER_SIZE) };
-            let fuse_fits = max_param.is_some_and(|size| size >= blend::FUSED_ARG_BYTES);
-            let fuse_ext_fits = max_param.is_some_and(|size| size >= blend::FUSED_EXT_ARG_BYTES);
-            let cover_layer = cl.CreateImage.is_some() && {
-                let mut cerr = 0;
-                let kernel = unsafe {
-                    (cl.CreateKernel)(program, c"cover_finish_layer".as_ptr(), &raw mut cerr)
-                };
-                if cerr == CL_SUCCESS && !kernel.is_null() {
-                    unsafe { (cl.ReleaseKernel)(kernel) };
-                    true
-                } else {
-                    false
-                }
-            };
-            let blend_slots = std::sync::Arc::new(blend::Slots::new(units.len()));
-            let readbacks = std::sync::Arc::new(blend::Slots::new(2 * units.len()));
-            cards.push(Self {
-                cl: std::sync::Arc::clone(&cl),
-                context,
-                device,
-                profile,
-                program,
-                variants,
-                depth,
-                linear,
-                device_name,
-                units,
-                cache_resources,
-                next_upload: std::sync::atomic::AtomicUsize::new(0),
-                super_cache: std::sync::Mutex::new(Vec::new()),
-                super_held: std::sync::Mutex::new(Vec::new()),
-                super_evicted: std::sync::Mutex::new(std::collections::VecDeque::new()),
-                super_cap: std::sync::atomic::AtomicUsize::new(RECENT_FRAMES),
-                frame_floor: std::sync::atomic::AtomicUsize::new(0),
-                frame_bytes: std::sync::atomic::AtomicUsize::new(0),
-                frame_budget,
-                fuse_fits,
-                fuse_ext_fits,
-                cover_layer,
-                image_pool: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-                still: std::sync::Mutex::new(StillState {
-                    queue: std::ptr::null_mut(),
-                    kernels: [std::ptr::null_mut(); 2],
-                    scratch: std::ptr::null_mut(),
-                    dims: (0, 0),
-                }),
-                hold: std::ptr::null_mut(),
-                layer: std::sync::Mutex::new(layer::LayerState::new()),
-                blend_pool: std::sync::Mutex::new(Vec::new()),
-                readbacks,
-                blend_slots,
-                blending: std::sync::atomic::AtomicBool::new(false),
-                blend_units: std::sync::Mutex::new(Vec::new()),
-                pins: std::sync::Mutex::new(Vec::new()),
-                dst_pool: std::sync::Mutex::new(Vec::new()),
-                pressure: Pressure {
-                    epoch: std::sync::atomic::AtomicUsize::new(0),
-                    events: std::sync::atomic::AtomicUsize::new(0),
-                    strained: std::sync::atomic::AtomicBool::new(false),
-                    cpu: std::sync::atomic::AtomicBool::new(false),
-                    fallback: std::sync::Mutex::new(Fallback {
-                        since: std::time::Instant::now(),
-                        wait: std::time::Duration::ZERO,
-                        free: None,
-                    }),
-                },
-                vram,
-                reserve: total.unwrap_or(0) / RESERVE_SHARE,
-            });
-            if !all {
                 break;
             }
+            cache_resources.push(std::sync::Mutex::new(CacheResources {
+                kernel,
+                copy_kernel: copy,
+                queue,
+            }));
         }
-        Ok(cards)
+        let device_name = unsafe { device_name(&cl, device) };
+        let total = unsafe { device_size(&cl, device, CL_DEVICE_GLOBAL_MEM_SIZE) };
+        let frame_budget = total.unwrap_or(usize::MAX) / FRAME_BUDGET_SHARE;
+        let vram = unsafe { vram::Vram::open(&cl, device) };
+        let max_param = unsafe { device_size(&cl, device, CL_DEVICE_MAX_PARAMETER_SIZE) };
+        let fuse_fits = max_param.is_some_and(|size| size >= blend::FUSED_ARG_BYTES);
+        let fuse_ext_fits = max_param.is_some_and(|size| size >= blend::FUSED_EXT_ARG_BYTES);
+        let cover_layer = cl.CreateImage.is_some() && {
+            let mut cerr = 0;
+            let kernel = unsafe {
+                (cl.CreateKernel)(program, c"cover_finish_layer".as_ptr(), &raw mut cerr)
+            };
+            if cerr == CL_SUCCESS && !kernel.is_null() {
+                unsafe { (cl.ReleaseKernel)(kernel) };
+                true
+            } else {
+                false
+            }
+        };
+        let blend_slots = std::sync::Arc::new(blend::Slots::new(units.len()));
+        let readbacks = std::sync::Arc::new(blend::Slots::new(2 * units.len()));
+        svpflow_host::context::register(device, context);
+        Some(Self {
+            cl,
+            context,
+            device,
+            profile,
+            program,
+            variants,
+            depth,
+            linear,
+            device_name,
+            units,
+            cache_resources,
+            next_upload: std::sync::atomic::AtomicUsize::new(0),
+            super_cache: std::sync::Mutex::new(Vec::new()),
+            super_held: std::sync::Mutex::new(Vec::new()),
+            super_evicted: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            super_cap: std::sync::atomic::AtomicUsize::new(RECENT_FRAMES),
+            frame_floor: std::sync::atomic::AtomicUsize::new(0),
+            frame_bytes: std::sync::atomic::AtomicUsize::new(0),
+            frame_budget,
+            fuse_fits,
+            fuse_ext_fits,
+            cover_layer,
+            image_pool: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            still: std::sync::Mutex::new(StillState {
+                queue: std::ptr::null_mut(),
+                kernels: [std::ptr::null_mut(); 2],
+                scratch: std::ptr::null_mut(),
+                dims: (0, 0),
+            }),
+            hold: std::ptr::null_mut(),
+            layer: std::sync::Mutex::new(layer::LayerState::new()),
+            blend_pool: std::sync::Mutex::new(Vec::new()),
+            readbacks,
+            blend_slots,
+            blending: std::sync::atomic::AtomicBool::new(false),
+            blend_units: std::sync::Mutex::new(Vec::new()),
+            pins: std::sync::Mutex::new(Vec::new()),
+            dst_pool: std::sync::Mutex::new(Vec::new()),
+            pressure: Pressure {
+                epoch: std::sync::atomic::AtomicUsize::new(0),
+                events: std::sync::atomic::AtomicUsize::new(0),
+                strained: std::sync::atomic::AtomicBool::new(false),
+                cpu: std::sync::atomic::AtomicBool::new(false),
+                fallback: std::sync::Mutex::new(Fallback {
+                    since: std::time::Instant::now(),
+                    wait: std::time::Duration::ZERO,
+                    free: None,
+                }),
+            },
+            vram,
+            reserve: total.unwrap_or(0) / RESERVE_SHARE,
+        })
     }
 
     pub fn is_linear(&self) -> bool {
@@ -696,10 +746,9 @@ impl GpuContext {
         &self.device_name
     }
 
-    fn acquire(&self, motion_key: i64) -> std::sync::MutexGuard<'_, Unit> {
+    fn acquire(&self, local_pair: usize) -> std::sync::MutexGuard<'_, Unit> {
         let n = self.blend_slots.total().min(self.units.len());
-        let pair = usize::try_from(motion_key >> 8).unwrap_or_default();
-        self.units[pair % n]
+        self.units[local_pair % n]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -839,10 +888,11 @@ impl GpuContext {
             release_event: self.cl.ReleaseEvent,
             release: self.cl.ReleaseMemObject,
             pool: std::sync::Arc::clone(&self.image_pool),
-            pool_cap: self
-                .super_cap
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .min(IMAGE_POOL_CAP),
+            pool_cap: std::sync::atomic::AtomicUsize::new(
+                self.super_cap
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(IMAGE_POOL_CAP),
+            ),
             dims,
             luma: (width, height),
         };
@@ -938,66 +988,75 @@ impl GpuContext {
                 }
             }
         }
-        let mut write_done: ClEvent = std::ptr::null_mut();
         if !device_copied {
-            unsafe {
-                self.enqueue_plane_at(resources.queue, packed, planes[0], 0, 0, std::ptr::null_mut())?;
-                self.enqueue_plane_at(resources.queue, packed, planes[1], 0, height, std::ptr::null_mut())?;
-                self.enqueue_plane_at(
-                    resources.queue,
-                    packed,
-                    planes[2],
-                    planes[1].width,
-                    height,
-                    &raw mut write_done,
-                )?;
+            let bytes = if self.depth > 8 { 2 } else { 1 };
+            let valid = planes.iter().all(|plane| {
+                plane.data.len()
+                    >= plane
+                        .stride
+                        .saturating_mul(plane.height.saturating_sub(1))
+                        .saturating_add(plane.width * bytes)
+            });
+            if !valid {
+                return None;
+            }
+            let uploaded = unsafe {
+                self.enqueue_plane_at(resources.queue, packed, planes[0], 0, 0)
+                    .and_then(|()| {
+                        self.enqueue_plane_at(resources.queue, packed, planes[1], 0, height)
+                    })
+                    .and_then(|()| {
+                        self.enqueue_plane_at(
+                            resources.queue,
+                            packed,
+                            planes[2],
+                            planes[1].width,
+                            height,
+                        )
+                    })
+            };
+            if uploaded.is_none() {
+                if unsafe { self.note((self.cl.Finish)(resources.queue)) } != CL_SUCCESS {
+                    entry
+                        .pool_cap
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                return None;
             }
         }
         unsafe {
             if self.linear {
-                if (self.cl.SetKernelArg)(
+                let global = [width, height];
+                let queued = (self.cl.SetKernelArg)(
                     resources.kernel,
                     0,
                     size_of::<ClMem>(),
                     (&raw const entry.mems[3]).cast(),
-                ) != CL_SUCCESS
-                    || (self.cl.SetKernelArg)(
+                ) == CL_SUCCESS
+                    && (self.cl.SetKernelArg)(
                         resources.kernel,
                         1,
                         size_of::<ClMem>(),
                         (&raw const entry.mems[0]).cast(),
-                    ) != CL_SUCCESS
-                {
-                    if !write_done.is_null() {
-                        self.wait_event(resources.queue, write_done);
+                    ) == CL_SUCCESS
+                    && self.note((self.cl.EnqueueNDRangeKernel)(
+                        resources.queue,
+                        resources.kernel,
+                        2,
+                        std::ptr::null(),
+                        global.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        (&raw mut entry.ready).cast(),
+                    )) == CL_SUCCESS
+                    && (self.cl.Flush)(resources.queue) == CL_SUCCESS;
+                if !queued {
+                    if self.note((self.cl.Finish)(resources.queue)) != CL_SUCCESS {
+                        entry
+                            .pool_cap
+                            .store(0, std::sync::atomic::Ordering::Relaxed);
                     }
-                    return None;
-                }
-                let global = [width, height];
-                if self.note((self.cl.EnqueueNDRangeKernel)(
-                    resources.queue,
-                    resources.kernel,
-                    2,
-                    std::ptr::null(),
-                    global.as_ptr(),
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                    (&raw mut entry.ready).cast(),
-                )) != CL_SUCCESS
-                    || (self.cl.Flush)(resources.queue) != CL_SUCCESS
-                {
-                    if !write_done.is_null() {
-                        self.wait_event(resources.queue, write_done);
-                    }
-                    return None;
-                }
-            }
-            if !write_done.is_null() {
-                if !self.linear {
-                    (self.cl.Flush)(resources.queue);
-                }
-                if !self.wait_event(resources.queue, write_done) {
                     return None;
                 }
             }
@@ -1012,24 +1071,14 @@ impl GpuContext {
         plane: UploadPlane<'_>,
         x: usize,
         y: usize,
-        event: *mut ClEvent,
     ) -> Option<()> {
-        let bytes = if self.depth > 8 { 2 } else { 1 };
-        if plane.data.len()
-            < plane
-                .stride
-                .saturating_mul(plane.height.saturating_sub(1))
-                .saturating_add(plane.width * bytes)
-        {
-            return None;
-        }
         let origin = [x, y, 0];
         let region = [plane.width, plane.height, 1];
         let rc = unsafe {
             self.note((self.cl.EnqueueWriteImage)(
                 q,
                 mem,
-                CL_FALSE,
+                CL_TRUE,
                 origin.as_ptr(),
                 region.as_ptr(),
                 plane.stride,
@@ -1037,7 +1086,7 @@ impl GpuContext {
                 plane.data.as_ptr().cast(),
                 0,
                 std::ptr::null(),
-                event.cast(),
+                std::ptr::null_mut(),
             ))
         };
         (rc == CL_SUCCESS).then_some(())
@@ -1791,22 +1840,44 @@ impl GpuContext {
                         done.cast(),
                     )) == CL_SUCCESS
                 };
+                let mut limits_ok = true;
                 for (index, limit) in (3..).zip(limits) {
-                    (self.cl.SetKernelArg)(
+                    limits_ok &= (self.cl.SetKernelArg)(
                         pixels,
                         index,
                         size_of::<f32>(),
                         (&raw const limit).cast(),
-                    );
+                    ) == CL_SUCCESS;
                 }
-                let ready = set(pixels, 0, first.entry.mems[1])
+                let pixels_queued = limits_ok
+                    && set(pixels, 0, first.entry.mems[1])
                     && set(pixels, 1, second.entry.mems[1])
                     && set(pixels, 2, state.scratch)
                     && set(mask, 0, state.scratch)
                     && set(mask, 1, image.mem)
-                    && run(pixels, &waits, std::ptr::null_mut())
-                    && run(mask, &[], &raw mut done);
-                if !ready || (self.cl.Flush)(queue) != CL_SUCCESS {
+                    && run(pixels, &waits, std::ptr::null_mut());
+                let ready = pixels_queued
+                    && run(mask, &[], &raw mut done)
+                    && (self.cl.Flush)(queue) == CL_SUCCESS;
+                if !ready {
+                    if pixels_queued && self.note((self.cl.Finish)(queue)) != CL_SUCCESS {
+                        first
+                            .entry
+                            .pool_cap
+                            .store(0, std::sync::atomic::Ordering::Relaxed);
+                        second
+                            .entry
+                            .pool_cap
+                            .store(0, std::sync::atomic::Ordering::Relaxed);
+                        if !state.scratch.is_null() {
+                            (self.cl.ReleaseMemObject)(state.scratch);
+                            state.scratch = std::ptr::null_mut();
+                            state.dims = (0, 0);
+                        }
+                    }
+                    if !done.is_null() {
+                        (self.cl.ReleaseEvent)(done);
+                    }
                     return None;
                 }
             }
@@ -1915,6 +1986,7 @@ impl GpuContext {
         dst_v: &mut [u8],
         sv: i32,
         pv: KernelParams,
+        local_pair: usize,
         motion_key: i64,
         motion_width: usize,
         motion_height: usize,
@@ -1928,7 +2000,7 @@ impl GpuContext {
     ) -> Option<()> {
         let layer = layer.filter(|l| !l.is_empty());
         let _readback = self.readbacks.take()?;
-        let mut unit = self.acquire(motion_key);
+        let mut unit = self.acquire(local_pair);
         let use_quad = fast.1 && self.depth == 8 && still.is_none() && layer.is_none();
         let fast_bits = if fast.0 >= 1 { 1 << 19 } else { 0 }
             | if use_quad { 1 << 20 } else { 0 };
@@ -2197,9 +2269,10 @@ unsafe fn shared(cl: &OpenCl, device: ClDeviceId, depth: u32) -> Option<&'static
     if let Some(&(.., found)) = all.iter().find(|entry| (entry.0, entry.1) == key) {
         return Some(found);
     }
-    let context = svpflow_host::context::shared(device, || {
+    let existing = svpflow_host::context::existing(device);
+    let (context, owned) = if existing.is_null() {
         let mut err = 0;
-        let context = unsafe {
+        let created = unsafe {
             (cl.CreateContext)(
                 std::ptr::null(),
                 1,
@@ -2209,17 +2282,18 @@ unsafe fn shared(cl: &OpenCl, device: ClDeviceId, depth: u32) -> Option<&'static
                 &raw mut err,
             )
         };
-        if err == CL_SUCCESS {
-            context
-        } else {
-            std::ptr::null_mut()
+        if err != CL_SUCCESS || created.is_null() {
+            return None;
         }
-    });
-    if context.is_null() {
-        return None;
-    }
+        (created, true)
+    } else {
+        (existing, false)
+    };
     let base = format!("#define DEPTH {depth}\n{KERNEL_SRC}");
     let Ok(program) = (unsafe { build_program(cl, context, device, &base) }) else {
+        if owned {
+            unsafe { (cl.core.ReleaseContext)(context) };
+        }
         return None;
     };
     let made = Box::leak(Box::new(Shared {

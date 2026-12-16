@@ -16,11 +16,25 @@ pub const CL_DEVICE_VENDOR_ID: ClUint = 0x1001;
 pub const CL_DEVICE_MAX_COMPUTE_UNITS: ClUint = 0x1002;
 pub const CL_DEVICE_MAX_WORK_GROUP_SIZE: ClUint = 0x1004;
 pub const CL_DEVICE_MAX_MEM_ALLOC_SIZE: ClUint = 0x1010;
+pub const CL_DEVICE_IMAGE_SUPPORT: ClUint = 0x1016;
 pub const CL_DEVICE_GLOBAL_MEM_SIZE: ClUint = 0x101F;
 pub const CL_DEVICE_LOCAL_MEM_SIZE: ClUint = 0x1023;
+pub const CL_DEVICE_AVAILABLE: ClUint = 0x1027;
+pub const CL_DEVICE_COMPILER_AVAILABLE: ClUint = 0x1028;
 pub const CL_DEVICE_NAME: ClUint = 0x102B;
+pub const CL_DRIVER_VERSION: ClUint = 0x102D;
 pub const CL_DEVICE_EXTENSIONS: ClUint = 0x1030;
 pub const CL_DEVICE_HOST_UNIFIED_MEMORY: ClUint = 0x1035;
+pub const CL_DEVICE_UUID_KHR: ClUint = 0x106A;
+pub const CL_DEVICE_LUID_VALID_KHR: ClUint = 0x106C;
+pub const CL_DEVICE_LUID_KHR: ClUint = 0x106D;
+pub const CL_DEVICE_NODE_MASK_KHR: ClUint = 0x106E;
+pub const CL_DEVICE_INTEGRATED_MEMORY_NV: ClUint = 0x4006;
+pub const CL_DEVICE_PCI_BUS_ID_NV: ClUint = 0x4008;
+pub const CL_DEVICE_PCI_SLOT_ID_NV: ClUint = 0x4009;
+pub const CL_DEVICE_PCI_DOMAIN_ID_NV: ClUint = 0x400A;
+pub const CL_DEVICE_TOPOLOGY_AMD: ClUint = 0x4037;
+pub const CL_DEVICE_PCI_BUS_INFO_KHR: ClUint = 0x410F;
 pub const CL_KERNEL_WORK_GROUP_SIZE: ClUint = 0x11B0;
 pub const CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE: ClUint = 0x11B3;
 pub const CL_MEM_READ_WRITE: u64 = 1;
@@ -193,6 +207,7 @@ pub struct OpenCl {
     pub GetDeviceIDs: FnGetDeviceIDs,
     pub GetDeviceInfo: FnGetDeviceInfo,
     pub CreateContext: FnCreateContext,
+    pub ReleaseContext: FnRelease,
     pub CreateCommandQueue: FnCreateCommandQueue,
     pub CreateProgramWithSource: FnCreateProgramWithSource,
     pub BuildProgram: FnBuildProgram,
@@ -259,6 +274,7 @@ impl OpenCl {
             GetDeviceIDs: sym!("clGetDeviceIDs"),
             GetDeviceInfo: sym!("clGetDeviceInfo"),
             CreateContext: sym!("clCreateContext"),
+            ReleaseContext: sym!("clReleaseContext"),
             CreateCommandQueue: sym!("clCreateCommandQueue"),
             CreateProgramWithSource: sym!("clCreateProgramWithSource"),
             BuildProgram: sym!("clBuildProgram"),

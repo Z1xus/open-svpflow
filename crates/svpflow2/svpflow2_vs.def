@@ -7,3 +7,4 @@ EXPORTS
     osvp_plugin_threads
     osvp_plugin_stop
     osvp_cl_context_v1
+    osvp_cl_plan_v1

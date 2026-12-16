@@ -25,17 +25,56 @@ const RUN: i32 = 3;
 
 #[derive(Default)]
 pub(crate) struct Held {
-    device: std::sync::OnceLock<svpflow_host::hardware::Assignment>,
+    pinned: Option<usize>,
     cpu: crate::peel::Held,
-    gpu: crate::gpu::LayerHeld,
+    gpu: Vec<(usize, crate::gpu::LayerHeld)>,
     asked: Vec<i32>,
     pub(crate) more: bool,
 }
 
 impl Held {
-    pub(crate) fn device<'a>(&self, state: &'a FilterState) -> Option<&'a crate::gpu::GpuContext> {
-        let cards = state.gpu.as_ref()?;
-        Some(cards.get(self.device.get_or_init(|| cards.assign())))
+    pub(crate) fn pin(&mut self, state: &FilterState, pair: i32) {
+        if let Some(gpus) = state.gpu.as_ref() {
+            let pair = usize::try_from(pair).unwrap_or(0);
+            self.pinned = Some(gpus.owner_index(pair));
+        }
+    }
+
+    pub(crate) fn route<'a>(
+        &self,
+        state: &'a FilterState,
+        pair: i32,
+    ) -> Option<(usize, &'a crate::gpu::GpuContext, usize)> {
+        let gpus = state.gpu.as_ref()?;
+        let pair = usize::try_from(pair).unwrap_or(0);
+        if let Some(index) = self.pinned.filter(|&i| i < gpus.len()) {
+            Some((index, &gpus.cards[index], gpus.local_pair(pair)))
+        } else {
+            Some(gpus.route(pair))
+        }
+    }
+
+    pub(crate) fn pinned_device<'a>(
+        &self,
+        state: &'a FilterState,
+    ) -> Option<&'a crate::gpu::GpuContext> {
+        let gpus = state.gpu.as_ref()?;
+        let index = self.pinned.filter(|&i| i < gpus.len()).unwrap_or(0);
+        Some(&gpus.cards[index])
+    }
+
+    fn gpu_layer_mut(&mut self, device: usize) -> &mut crate::gpu::LayerHeld {
+        if let Some(pos) = self.gpu.iter().position(|(id, _)| *id == device) {
+            return &mut self.gpu[pos].1;
+        }
+        self.gpu.push((device, crate::gpu::LayerHeld::default()));
+        &mut self.gpu.last_mut().expect("pushed").1
+    }
+
+    fn gpu_layer(&self, device: usize) -> Option<&crate::gpu::LayerHeld> {
+        self.gpu
+            .iter()
+            .find_map(|(id, held)| (*id == device).then_some(held))
     }
 }
 
@@ -233,12 +272,13 @@ impl FilterState {
             return;
         };
         let chunks = last / layer::CHUNK;
+        let route = held.route(self, n);
         let gpu_active =
-            self.render_mode == 2 && held.device(self).is_some_and(|gpu| !gpu.cpu_render());
+            self.render_mode == 2 && route.is_some_and(|(_, gpu, _)| !gpu.cpu_render());
         let mut missing = if gpu_active {
             let chunk = n / layer::CHUNK;
-            held.device(self)
-                .map(|gpu| gpu.layer_hold(chunk, chunks, &mut held.gpu))
+            route
+                .map(|(device, gpu, _)| gpu.layer_hold(chunk, chunks, held.gpu_layer_mut(device)))
                 .unwrap_or_default()
         } else if crate::video_format::is_cpu_source(&self.video_info)
             && let Ok(layers) = self.layers.lock()
@@ -415,6 +455,7 @@ impl FilterState {
         &self,
         api: &frame::PlaneApi,
         fetch: &Fetch,
+        device: usize,
         gpu: &crate::gpu::GpuContext,
         n: i32,
         params: &ReferenceParams,
@@ -462,6 +503,8 @@ impl FilterState {
             Some(motion(k, field.as_ref()?))
         };
         let pairs = |chunk: i64| chunks.uploaded(gpu, chunk, true, &motions);
+        let empty = crate::gpu::LayerHeld::default();
+        let gpu_held = held.gpu_layer(device).unwrap_or(&empty);
         gpu.layer_fit(
             i64::from(n / layer::CHUNK),
             i64::from(last / layer::CHUNK),
@@ -470,7 +513,7 @@ impl FilterState {
             limit,
             proof,
             false,
-            &held.gpu,
+            gpu_held,
             pairs,
         )
     }
@@ -510,6 +553,7 @@ impl FilterState {
         motions: [(&[u16], &[u16]); 4],
         coverage: (&[u8], &[u8]),
         area: Option<(&[u8], &[u8])>,
+        local_pair: usize,
         motion_key: i64,
         blend: Option<&crate::gpu::BlendJob>,
         layer: Option<&std::sync::Arc<crate::gpu::Layer>>,
@@ -608,6 +652,7 @@ impl FilterState {
             v,
             sv,
             params[2],
+            local_pair,
             key,
             usize::try_from(width).unwrap_or(0),
             usize::try_from(height).unwrap_or(0),
@@ -1046,6 +1091,7 @@ impl FilterState {
         let (use_fwd, use_bwd, force13) = engine::directions(&params, phase, class);
         let field = field();
         let gpu_failed = std::cell::Cell::new(false);
+        let route = held.route(self, n);
         let calculate = |cpu| unsafe {
             self.reference_calculate(
                 &api,
@@ -1066,13 +1112,14 @@ impl FilterState {
                 &vector_data,
                 blend,
                 held,
+                route,
                 core,
                 cpu,
                 &gpu_failed,
             )
         };
         let fits_cpu = self.cpu_fits();
-        let output = if let Some(gpu) = held.device(self) {
+        let output = if let Some((_, gpu, _)) = route {
             if blend.is_none() {
                 gpu.retry();
             }
@@ -1132,6 +1179,7 @@ impl FilterState {
         vector_data: &metadata::VectorData,
         blend: Option<&crate::gpu::BlendJob>,
         held: &Held,
+        route: Option<(usize, &crate::gpu::GpuContext, usize)>,
         core: vs::Raw,
         cpu: bool,
         gpu_failed: &std::cell::Cell<bool>,
@@ -1147,9 +1195,7 @@ impl FilterState {
         let gpu_cover = !cpu
             && !adaptive_blend
             && self.render_mode == 2
-            && held
-                .device(self)
-                .is_some_and(|gpu| blend.is_none() || gpu.supports_blend_cover())
+            && route.is_some_and(|(_, gpu, _)| blend.is_none() || gpu.supports_blend_cover())
             && selected >= 21
             && params.sad.is_none();
         let engine::Masks {
@@ -1217,7 +1263,7 @@ impl FilterState {
         renderer.set_fast(params.fast, params.fast_cpu());
         if self.render_mode == 2
             && !cpu
-            && let Some(gpu) = held.device(self)
+            && let Some((device, gpu, local_pair)) = route
         {
             let linear = engine::gpu_linear(params, self.video_info.width);
             let kernel_params = engine::gpu_params(
@@ -1238,9 +1284,9 @@ impl FilterState {
                 layout,
                 times: [256 - time, time],
             });
-            let Ok(layer) =
-                (unsafe { self.layer(api, fetch, gpu, n, params, vector_data, field, held) })
-            else {
+            let Ok(layer) = (unsafe {
+                self.layer(api, fetch, device, gpu, n, params, vector_data, field, held)
+            }) else {
                 gpu_failed.set(true);
                 return std::ptr::null();
             };
@@ -1266,6 +1312,7 @@ impl FilterState {
                     sad_masks
                         .as_ref()
                         .map(|(first, second)| (&second[..], &first[..])),
+                    local_pair,
                     motion_key,
                     blend,
                     layer.as_ref(),
@@ -1375,7 +1422,7 @@ impl FilterState {
             // a gpu failure can leave this chunk without cpu frames
             if fit.is_none()
                 && self.layer_plan().is_some()
-                && held.asked.contains(&(n / layer::CHUNK))
+                && crate::video_format::is_cpu_source(&self.video_info)
             {
                 unsafe { api.free(output.cast_const()) };
                 return std::ptr::null();

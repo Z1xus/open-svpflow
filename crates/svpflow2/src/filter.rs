@@ -99,7 +99,15 @@ pub(crate) unsafe fn build_state(
     }
     options.normalize_scene_mode(mode, &video_info.source());
     options.apply_source_depth(video_format::source_depth(&video_info));
-    let mut data = unsafe { collect_state(mode, input, vsapi, &api, source, video_info, options) };
+    let mut data =
+        match unsafe { collect_state(mode, input, vsapi, &api, source, video_info, options) } {
+            Ok(data) => data,
+            Err(message) => {
+                let message = std::ffi::CString::new(message).unwrap_or_default();
+                unsafe { set_error(output, vsapi, message.as_ptr()) };
+                return None;
+            }
+        };
     data.later = unsafe { later_requests(core, vsapi) };
     if let metadata::VectorRecord::Ready(vectors) = data.vector_data() {
         data.options.scale_scene_limits(vectors.block);
@@ -339,7 +347,7 @@ unsafe fn collect_state(
     source: vs::Raw,
     video_info: vs::VideoInfo,
     options: options::Options,
-) -> FilterData {
+) -> Result<FilterData, String> {
     let get_int = unsafe { vs::table_fn::<vs::PropGetInt>(vsapi, vs::PROP_GET_INT) };
     let vdata = get_int_prop(get_int, input, strings::VDATA.as_ptr().cast());
     let mut clips = core::Clips::empty();
@@ -389,16 +397,27 @@ unsafe fn collect_state(
         metadata::scene_luma_lut(3, options.scene_luma()),
     ];
 
+    let coupled = (vdata != 0)
+        .then(|| svpflow_host::context::lookup_plan(vdata as usize))
+        .flatten();
     let wanted = mode <= 1 && render_mode == 2 && !options.cpu_render();
     let gpu = if wanted {
-        crate::gpu::GpuContext::all(
-            i32::try_from(options.gpu_id()).unwrap_or(0),
+        match crate::gpu::GpuContext::open_plan(
+            options.gpu_selection(),
+            options.gpu_stripe(),
+            coupled.as_ref(),
             options.gpu_qn(),
             video_format::source_depth(&video_info)
                 .clamp(8, 16)
                 .cast_unsigned(),
             svpflow_core::smooth_engine::gpu_linear(&options.reference(), video_info.width),
-        )
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                unsafe { vs::free_nodes(clips.nodes(), vsapi) };
+                return Err(format!("SVSmoothFps: {error}"));
+            }
+        }
     } else {
         None
     };
@@ -452,7 +471,7 @@ unsafe fn collect_state(
     if mode <= 1 && data.render_mode == 2 && data.gpu.is_none() && !legacy {
         data.render_mode = 1;
     }
-    data
+    Ok(data)
 }
 
 fn generated_vector_data(
@@ -1055,8 +1074,8 @@ unsafe fn parse_params(
         return Some(options::Options::for_mode(mode));
     };
     let bytes = unsafe { slice::from_raw_parts(data.cast::<u8>(), size) };
-    match params::parse(bytes) {
-        Ok(value) => Some(options::Options::from_value(&value, mode)),
+    match params::parse(bytes).and_then(|value| options::Options::from_value(&value, mode)) {
+        Ok(options) => Some(options),
         Err(error) => {
             let mut message = Vec::with_capacity(strings::ERR_PARAMS.len() + error.len());
             message.extend_from_slice(&strings::ERR_PARAMS[..strings::ERR_PARAMS.len() - 1]);

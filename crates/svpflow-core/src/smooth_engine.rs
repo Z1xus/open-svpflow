@@ -641,7 +641,7 @@ impl Engine {
             return Err("dimensions must be positive and even".into());
         }
         let value = params::parse(options.as_bytes())?;
-        let mut options = Options::from_value(&value, 0);
+        let mut options = Options::from_value(&value, 0)?;
         if options.validate(0).is_err() || options.validate_timing(0, source).is_err() {
             return Err("invalid smooth options".into());
         }

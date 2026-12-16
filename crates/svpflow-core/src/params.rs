@@ -10,6 +10,33 @@ pub fn parse(input: &[u8]) -> Result<Value, String> {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GpuSelection {
+    #[default]
+    Auto,
+    Prefer(usize),
+    Explicit(Box<[usize]>),
+}
+
+impl GpuSelection {
+    #[must_use]
+    pub const fn is_explicit(&self) -> bool {
+        matches!(self, Self::Explicit(_))
+    }
+
+    #[must_use]
+    pub fn format_opt(&self) -> Option<String> {
+        match self {
+            Self::Auto => None,
+            Self::Prefer(id) => Some(format!("gpuid:{id}")),
+            Self::Explicit(ids) => {
+                let list: Vec<String> = ids.iter().map(usize::to_string).collect();
+                Some(format!("gpuid:[{}]", list.join(",")))
+            }
+        }
+    }
+}
+
 pub enum Value {
     Object(Vec<(String, Self)>),
     Array(Vec<Self>),
@@ -70,6 +97,53 @@ impl Value {
         }
     }
 
+    pub fn has(&self, path: &[&str]) -> bool {
+        self.at(path).is_some()
+    }
+
+    pub fn gpu_selection(&self) -> Result<GpuSelection, String> {
+        match self.at(&["gpuid"]) {
+            None | Some(Self::Null) => Ok(GpuSelection::Auto),
+            Some(Self::Array(items)) => {
+                if items.is_empty() {
+                    return Err("gpuid list must not be empty".into());
+                }
+                let mut ids = Vec::with_capacity(items.len());
+                for item in items {
+                    let Self::Number(value) = item else {
+                        return Err("gpuid list entries must be non-negative integers".into());
+                    };
+                    let idx = parse_exact_u32(*value).ok_or_else(|| {
+                        "gpuid list entries must be non-negative integers".to_owned()
+                    })?;
+                    if ids.contains(&idx) {
+                        return Err(format!("duplicate gpuid {idx} in list"));
+                    }
+                    ids.push(idx);
+                }
+                Ok(GpuSelection::Explicit(ids.into_boxed_slice()))
+            }
+            Some(Self::Number(_) | Self::Bool(_)) => match self.int_at(&["gpuid"]) {
+                Some(id) if id >= 0 => Ok(GpuSelection::Prefer(
+                    usize::try_from(id).unwrap_or(usize::MAX),
+                )),
+                _ => Ok(GpuSelection::Auto),
+            },
+            Some(_) => Err("gpuid must be an integer or a list of integers".into()),
+        }
+    }
+
+    pub fn gpu_stripe(&self) -> Result<usize, String> {
+        match self.at(&["gpu_stripe"]) {
+            None | Some(Self::Null) => Ok(1),
+            Some(Self::Number(value)) => match parse_exact_u32(*value) {
+                Some(stripe) if stripe >= 1 => Ok(stripe),
+                _ => Err("gpu_stripe must be a positive integer".into()),
+            },
+            Some(_) => Err("gpu_stripe must be a positive integer".into()),
+        }
+    }
+
     fn at(&self, path: &[&str]) -> Option<&Self> {
         let mut value = self;
         for key in path {
@@ -87,6 +161,14 @@ impl Value {
             .rev()
             .find_map(|(entry_key, value)| (entry_key == key).then_some(value))
     }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn parse_exact_u32(value: f64) -> Option<usize> {
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > f64::from(u32::MAX) {
+        return None;
+    }
+    usize::try_from(value as u32).ok()
 }
 
 struct Parser<'a> {

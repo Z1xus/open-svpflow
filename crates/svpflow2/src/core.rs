@@ -77,7 +77,7 @@ pub(crate) struct FilterState {
     pub(crate) video_info: vs::VideoInfo,
     pub(crate) super_info: Option<vs::VideoInfo>,
 
-    pub(crate) gpu: Option<svpflow_host::hardware::Devices<crate::gpu::GpuContext>>,
+    pub(crate) gpu: Option<svpflow_host::hardware::DevicePlan<crate::gpu::GpuContext>>,
 
     pub(crate) nvof: Option<crate::nvof::NvofContext>,
 
@@ -456,6 +456,7 @@ impl FilterState {
                         next_merged_source,
                         frame,
                         source_frame,
+                        held,
                         core,
                         vsapi,
                     )
@@ -548,6 +549,7 @@ impl FilterState {
                                 &payload,
                                 frame,
                                 source_frame,
+                                held,
                                 core,
                                 vsapi,
                             )
@@ -640,6 +642,7 @@ impl FilterState {
                             std::ptr::null(),
                             frame,
                             source_frame,
+                            held,
                             core,
                             vsapi,
                         )
@@ -974,6 +977,7 @@ impl FilterState {
         next_merged_source: vs::ConstRaw,
         frame: i32,
         source_frame: i32,
+        held: &crate::reference::Held,
         core: vs::Raw,
         vsapi: vs::ConstRaw,
     ) -> Option<RenderedFrame> {
@@ -987,6 +991,7 @@ impl FilterState {
                 next_merged_source,
                 frame,
                 source_frame,
+                held,
                 core,
                 vsapi,
             )
@@ -1001,6 +1006,7 @@ impl FilterState {
         vectors: &[u8],
         frame: i32,
         source_frame: i32,
+        held: &crate::reference::Held,
         core: vs::Raw,
         vsapi: vs::ConstRaw,
     ) -> Option<RenderedFrame> {
@@ -1014,6 +1020,7 @@ impl FilterState {
                 std::ptr::null(),
                 frame,
                 source_frame,
+                held,
                 core,
                 vsapi,
             )
@@ -1031,6 +1038,7 @@ impl FilterState {
         next_merged_source: vs::ConstRaw,
         frame: i32,
         source_frame: i32,
+        held: &crate::reference::Held,
         core: vs::Raw,
         vsapi: vs::ConstRaw,
     ) -> Option<RenderedFrame> {
@@ -1137,6 +1145,7 @@ impl FilterState {
                 requested_algo,
                 merged_source,
                 next_merged_source,
+                held,
             )
         }
         .is_none()
@@ -1524,6 +1533,7 @@ impl FilterState {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn render_into_output(
         &self,
         api: &frame::PlaneApi,
@@ -1538,6 +1548,7 @@ impl FilterState {
         requested_algo: i32,
         merged_source: vs::ConstRaw,
         next_merged_source: vs::ConstRaw,
+        held: &crate::reference::Held,
     ) -> Option<()> {
         let Some((src0_y, src0_y_stride, src0_y_len)) =
             (unsafe { api.read_plane(source, 0, usize_height(self.video_info.height)) })
@@ -1922,26 +1933,27 @@ impl FilterState {
             algo
         };
         let used_gpu = gpu_candidate
-            && self.gpu.as_ref().is_some_and(|gpus| {
-                let assignment = gpus.assign();
-                let gpu = gpus.get(&assignment);
-                gpu_render_frame(
-                    gpu,
-                    &cpu,
-                    &mut dst,
-                    raw_sources0,
-                    raw_sources1,
-                    motion0,
-                    motion1,
-                    motion2,
-                    motion3,
-                    coverage,
-                    area_mask,
-                    gpu_algorithm,
-                    source_frame,
-                    self.options.cubic_positive(),
-                )
-            });
+            && held
+                .route(self, source_frame)
+                .is_some_and(|(_, gpu, local_pair)| {
+                    gpu_render_frame(
+                        gpu,
+                        &cpu,
+                        &mut dst,
+                        raw_sources0,
+                        raw_sources1,
+                        motion0,
+                        motion1,
+                        motion2,
+                        motion3,
+                        coverage,
+                        area_mask,
+                        gpu_algorithm,
+                        source_frame,
+                        local_pair,
+                        self.options.cubic_positive(),
+                    )
+                });
         if !used_gpu {
             cpu.set_threshold(render_threshold);
             let render_parallel =
@@ -3592,6 +3604,7 @@ fn gpu_render_frame(
     area: Option<renderer::MaskPlanes<'_>>,
     algorithm: i32,
     source_frame: i32,
+    local_pair: usize,
     cubic: bool,
 ) -> bool {
     fn uploads(
@@ -3682,7 +3695,8 @@ fn gpu_render_frame(
         dst.v.data,
         dst.v.stride as i32,
         make(true, plane_uv.width, plane_y.height),
-        i64::from(source_frame),
+        local_pair,
+        i64::from(source_frame) << 8,
         grid_w,
         grid_h,
         motions,

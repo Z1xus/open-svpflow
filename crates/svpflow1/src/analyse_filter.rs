@@ -14,8 +14,9 @@ struct AnalyseState {
     src_node: vs::Raw,
     vi: vs::VideoInfo,
     params: AnalyseParams,
+    gpu: Option<svpflow_host::hardware::DevicePlan<&'static analyse::RefineGpu>>,
     super_height: usize,
-    _header: Box<[i32]>,
+    header: Box<[i32]>,
     gray_format: vs::ConstRaw,
     depth: i32,
     ahead: Mutex<HashMap<i32, Arc<Slot>>>,
@@ -154,7 +155,9 @@ impl AnalyseState {
             chroma_shift: params.chroma_shift,
         };
         let keys = self.pair(n).map(|frame| (self.id, frame, self.uses(frame)));
-        analyse::analyse(params, &view(0), &view(1), Some(keys))
+        let pair = usize::try_from(n).unwrap_or(0);
+        let gpu = self.gpu.as_ref().map(|plan| *plan.owner(pair));
+        analyse::analyse(params, &view(0), &view(1), Some(keys), gpu)
     }
 
     unsafe fn look_ahead(&self, api: &FrameApi, n: i32, frame_ctx: vs::Raw) -> (Arc<Slot>, bool) {
@@ -278,6 +281,12 @@ unsafe fn create_analyse_inner(
             .map_err(|e| format!("SVAnalyse: invalid 'params' syntax: {e}"))?;
         let super_params = SuperParams::unpack(sdata)?;
         let params = AnalyseParams::new(options.as_ref(), super_params, chroma_shift)?;
+        let (gpu, failed_gpus) = if params.gpu_mode == 1 {
+            analyse::open_gpu(&params.gpu_selection, params.gpu_stripe)
+                .map_err(|e| format!("SVAnalyse: {e}"))?
+        } else {
+            (None, Vec::new())
+        };
 
         let full = super_params.has_finest_level();
         if !full && given_src.is_null() {
@@ -322,6 +331,10 @@ unsafe fn create_analyse_inner(
         };
 
         let header: Box<[i32]> = Box::new(analyse::analysis_header(&params));
+        if let Some(ref plan) = gpu {
+            let active: Vec<_> = plan.cards.iter().map(|g| g.device_handle()).collect();
+            svpflow_host::context::register_plan(header.as_ptr() as usize, &active, &failed_gpus);
+        }
         unsafe { prop_set_int(output, c"data".as_ptr(), header.as_ptr() as i64, 0) };
 
         let mut num_frames = src_vi.num_frames;
@@ -343,8 +356,9 @@ unsafe fn create_analyse_inner(
             src_node,
             vi,
             params,
+            gpu,
             super_height: super_height as usize,
-            _header: header,
+            header,
             gray_format: gray,
             depth: (cache / CACHE_SHARE / held.max(1)).clamp(0, MAX_AHEAD) as i32,
             ahead: Mutex::default(),
@@ -434,6 +448,7 @@ unsafe extern "system" fn free_analyse(
             _ => drop(slot.take()),
         }
     }
+    svpflow_host::context::unregister_plan(state.header.as_ptr() as usize);
     crate::analyse::purge(state.id);
     unsafe { vs::free_node(state.super_node, vsapi) };
     unsafe { vs::free_node(state.src_node, vsapi) };
