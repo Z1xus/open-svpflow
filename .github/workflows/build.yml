@@ -31,6 +31,7 @@ jobs:
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
+            ~/.cache/zig
             target/ci
           key: tools-${{ matrix.target }}-${{ hashFiles('.github/build.sh', 'Cargo.lock') }}
           restore-keys: |

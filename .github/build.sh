@@ -3,12 +3,13 @@ set -euo pipefail
 
 target="${1:?target is required}"
 output="${2:-dist}"
-zig_version=0.15.2
-zig_package=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+zig_version=0.16.0
+zig_package=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
 zigbuild_version=v0.23.4
 zigbuild_package=6b69963040818ca1ef573d8135a95aa902e17cf7f873c32c6426642dadfe7f59
 xwin_version=v0.23.1
 xwin_package=c492c6dfb7e5ac0eee586b796e0fc950ba13077e7f0bbb046f445d71790d5360
+libsystem_version=0.15.2
 libsystem_package=4f96f1402e1950b1764ac6accd0d2b9c1ca197b7783caae5e838fd0a4b474028
 
 root="$(pwd -P)"
@@ -81,7 +82,7 @@ if [[ "$(uname -s)" == Linux ]]; then
       syslib="$work/macos-syslib"
       if [[ ! -f "$syslib/libSystem.tbd" ]]; then
         mkdir -p "$syslib"
-        curl -fsSL "https://raw.githubusercontent.com/ziglang/zig/$zig_version/lib/libc/darwin/libSystem.tbd" -o "$syslib/libSystem.tbd"
+        curl -fsSL "https://raw.githubusercontent.com/ziglang/zig/$libsystem_version/lib/libc/darwin/libSystem.tbd" -o "$syslib/libSystem.tbd"
         check "$syslib/libSystem.tbd" "$libsystem_package"
         ln -sf libSystem.tbd "$syslib/libc.tbd"
         ln -sf libSystem.tbd "$syslib/libm.tbd"
