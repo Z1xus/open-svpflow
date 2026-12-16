@@ -159,7 +159,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "svpflow-capi"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "libloading",
  "svpflow-core",
@@ -168,14 +168,14 @@ dependencies = [
 
 [[package]]
 name = "svpflow-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "svpflow-host"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "libloading",
  "svpflow-core",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "svpflow-wasm"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rayon",
  "svpflow-core",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "svpflow1"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rayon",
  "svpflow-core",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "svpflow2"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "libloading",
  "svpflow-core",
